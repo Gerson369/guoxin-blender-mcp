@@ -425,7 +425,7 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
         view = context.view_layer
         view.update()
         objects = dict.fromkeys(asset_root(obj) or obj for obj in context.selected_objects)
-        roots, changed, centered, skipped = [], 0, 0, 0
+        roots, processed, changed, centered, skipped = [], [], 0, 0, 0
         for obj in objects:
             if obj.get(ROOT_KEY):
                 if (obj.parent or obj.constraints or obj.animation_data or obj.library or obj.override_library
@@ -439,6 +439,7 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
                     continue
                 point = foundation_center(foundation, obj.matrix_world)
                 roots.append(obj)
+                processed.append(obj)
                 if (point - obj.matrix_world.translation).length <= 1e-5:
                     centered += 1
                     continue
@@ -450,6 +451,7 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
                     continue
                 corners = [Vector(corner) for corner in obj.bound_box]
                 center = sum(corners, Vector()) / len(corners)
+                processed.append(obj)
                 if center.length <= 1e-5:
                     centered += 1
                     continue
@@ -460,6 +462,17 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
             self.report({'WARNING'}, tr('No safe origin could be inferred for the selection.'))
             return {'CANCELLED'}
         view.update()
+        active = view.objects.active
+        active = (asset_root(active) or active) if active else None
+        if active not in processed:
+            active = processed[0]
+        if len(objects) == 1:
+            select_object(context, active)
+        else:
+            active.select_set(True)
+            view.objects.active = active
+        context.scene.tool_settings.transform_pivot_point = 'ACTIVE_ELEMENT'
+        context.scene.cursor.location = active.matrix_world.translation
         asset_check.refresh_report(context, roots)
         message = tr('Origins adjusted: {changed} · Already centred: {centred} · Skipped: {skipped}',
                      changed=changed, centred=centered, skipped=skipped)
@@ -497,6 +510,7 @@ class BR_PT_GameAsset(bpy.types.Panel):
     def draw(self, context):
         self.layout.operator_context = 'INVOKE_DEFAULT'
         from . import asset_check
+        self.layout.prop(context.scene, 'blendrelay_select_whole_asset', text=tr('Click to select whole asset'))
         draw_actions(self.layout, context, in_panel=True)
         asset_check.draw_latest(self.layout, context)
 
@@ -505,13 +519,17 @@ CLASSES = (BR_PG_AssetReview, BR_OT_OrganizeGameAsset, BR_OT_UnpackGameAsset, BR
 
 
 def register():
+    from . import asset_selection
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.VIEW3D_MT_object_context_menu.append(draw_context_menu)
     bpy.app.handlers.load_pre.append(stop_preview)
+    asset_selection.register()
 
 
 def unregister():
+    from . import asset_selection
+    asset_selection.unregister()
     stop_preview()
     bpy.app.handlers.load_pre.remove(stop_preview)
     bpy.types.VIEW3D_MT_object_context_menu.remove(draw_context_menu)
