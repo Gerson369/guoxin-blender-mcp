@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Minimal connection and version UI for arbitrary Blender scenes."""
 import json
+import atexit
 import math
 import os
 import re
@@ -20,7 +21,7 @@ from bpy.props import BoolProperty, StringProperty, EnumProperty, IntProperty, F
 from .client import Connection,default_root
 from . import edit_context, workflow, run_metrics, conversation, agent_permissions, agent_process, agent_stream
 from . import general, sketch, viewport_hud, target_region, ai_editor, ai_workspace
-from . import asset_ui, claude_model_discovery, hud_preferences, agent_preferences
+from . import asset_ui, claude_model_discovery, hud_preferences, agent_preferences, run_recovery
 from .transport import IMAGE_PATHS_FEATURE, bounded_ack, inline_images
 
 STATE=dict(connection=None,online=False,instance=uuid.uuid4().hex,status='Disconnected',last_poll=0,versions=[],ack=None,root=None,
@@ -28,6 +29,7 @@ STATE=dict(connection=None,online=False,instance=uuid.uuid4().hex,status='Discon
            agent_process=None,agent_output=None,agent_log=None,agent_backend='CODEX',agent_model='',agent_started=0,
            active_agent_run_id=None,agent_job_errors=[],agent_recovered_errors=0,agent_expected_edit=False,agent_successful_edits=0,workspace_id=None,stopped_runs=set(),agent_workspace_id=None,agent_file=None,in_job=False,reopened_run=None,reopened_runs=set(),
            agent_verify_after=False,agent_is_verification=False,agent_original_request='')
+_recovery_lock = threading.RLock()
 
 
 def redraw():
@@ -791,6 +793,110 @@ def ensure_connected(context=None):
         return False
 
 
+def recovery_permissions(scene):
+    return {name: getattr(scene, 'blendrelay_' + name) for name in
+            ('permission_mode', 'allow_python_execution', 'unattended_agent_permissions', 'allow_antigravity_mcp')}
+
+
+def recovery_journal(context):
+    if context.scene is None or not bpy.data.filepath or not Path(bpy.data.filepath).is_file():
+        return None
+    root = Path(STATE['root'] or context.scene.blendrelay_runtime_dir or default_root()).resolve()
+    workspace = general.known_workspace_id(context.scene, root)
+    if not workspace:
+        return None
+    return run_recovery.Journal(root / 'workspaces' / workspace, bpy.data.filepath, workspace)
+
+
+def remember_recovery_session(run_id, identifier):
+    if not isinstance(identifier, str):
+        return
+    with _recovery_lock:
+        payload = STATE.get('recovery_payload')
+        if run_id != STATE.get('active_agent_run_id') or not payload or payload['agent'] != STATE['agent_backend']:
+            return
+        payload['session_id'] = identifier
+        if lease := STATE.get('recovery_lease'):
+            try:
+                lease.update(session_id=identifier)
+            except (OSError, ValueError) as error:
+                print(f'[BlendRelay] Could not save the task session: {error}', flush=True)
+
+
+def finish_recovery(*, pause=False, process=None):
+    with _recovery_lock:
+        STATE.pop('recovery_payload', None)
+        lease = STATE.pop('recovery_lease', None)
+    if lease is None:
+        return
+    try:
+        if pause and process and process.poll() is None:
+            STATE['recovery_stopping'] = (lease, process)
+        elif pause:
+            lease.release()
+        else:
+            lease.clear()
+    except OSError as error:
+        lease.release()
+        print(f'[BlendRelay] Could not close the task journal: {error}', flush=True)
+
+
+def recover_open_project(context):
+    """Try once for this opening of the active saved file and scene."""
+    if stopping := STATE.get('recovery_stopping'):
+        lease, process = stopping
+        if process.poll() is None:
+            return False
+        lease.release()
+        STATE.pop('recovery_stopping', None)
+    if context.scene is None or STATE.get('agent_process') or reported_run_id():
+        return False
+    opening = (bpy.data.filepath, context.scene.as_pointer())
+    if STATE.get('recovery_seen') == opening:
+        return False
+    STATE['recovery_seen'] = opening
+    lease = None
+    try:
+        journal = recovery_journal(context)
+        lease = journal.claim() if journal else None
+        if lease is None:
+            return False
+        notes = ai_editor.recovery_history(journal.path.parent.parent / 'chats', lease.record)
+        start_agent(context, recovery=lease, recovery_notes=notes)
+        return True
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        if lease and STATE.get('recovery_lease') != lease:
+            lease.release()
+        message = tr('Could not automatically resume: {error}', error=str(error))
+        STATE['status'] = message
+        ai_editor.follow_scene(context.scene)
+        feed(message, 'status')
+        print(f'[BlendRelay] {message}', flush=True)
+        return False
+
+
+def shutdown_recoverable_agent():
+    """Close the child before relinquishing its project, keeping the saved task."""
+    process = STATE.get('agent_process') or STATE.get('codex_process')
+    if not process:
+        return
+    try:
+        if process.poll() is None:
+            with ai_editor._lock:
+                if run_id := STATE.get('active_agent_run_id'):
+                    STATE['stopped_runs'].add(run_id)
+            ai_editor._save_chat()
+            agent_process.cancel(process, backend=STATE.get('agent_backend', ''),
+                                 session_id=getattr(process, 'agent_session_id', ''),
+                                 executable=getattr(process, 'agent_executable', ''), grace=1.0, wait=True)
+            finish_recovery(pause=True, process=process)
+        else:
+            finish_recovery()
+    except Exception as error:
+        print(f'[BlendRelay] Could not close the active agent: {error}', flush=True)
+    STATE.update(agent_process=None, codex_process=None, active_agent_run_id=None)
+
+
 def log_agent_stream(line, agent_name, log_file, reader, current=None, run=''):
     """Keep one line of agent output in the run log, and show what it means.
 
@@ -823,12 +929,15 @@ def run_agent_reader(process, log_path, agent_name, final_path, conversation_pat
                 identifier = conversation.event_id(line)
                 if identifier and not getattr(process, 'agent_session_id', ''):
                     process.agent_session_id = identifier  # Lets Cancel interrupt an OpenCode session.
-                if identifier and conversation_path:
+                if identifier and conversation_path and (current is None or current()):
                     try:
                         conversation.save(conversation_path, backend, identifier)
                     except OSError as error:
                         print('Conversation ID could not be saved:', error, flush=True)
                     conversation_path = None  # Persist immediately, once per run.
+                if identifier and not getattr(process, 'recovery_session_saved', False):
+                    remember_recovery_session(run_id, identifier)
+                    process.recovery_session_saved = True
                 metrics.feed(line)
                 log_agent_stream(line, agent_name, log_file, reader, current, run=run_id or '')
     except Exception as e:
@@ -855,17 +964,24 @@ def run_agent_reader(process, log_path, agent_name, final_path, conversation_pat
                 pass
 
 
-def start_agent(context, prompt_override=None, use_region=False, verification_pass=False):
+def start_agent(context, prompt_override=None, use_region=False, verification_pass=False, *,
+                recovery=None, recovery_notes=''):
     disable_windows_quickedit()
     active_proc = STATE.get('agent_process') or STATE.get('codex_process')
-    if active_proc and active_proc.poll() is None:
+    if active_proc and active_proc.poll() is not None:
+        check_agent()
+        active_proc = STATE.get('agent_process') or STATE.get('codex_process')
+    if active_proc:
         agent_name = agent_display_name(STATE.get('agent_backend', 'CODEX'))
         raise RuntimeError(f'An {agent_name} prompt is already running. Click Cancel Running Task or wait for it to finish.')
     if not STATE.get('active_agent_run_id') and reported_run_id():
         # Until it is gone its requests are refused by its own ID; a new run would take them over.
         raise RuntimeError('The last task is still stopping. Send again in a moment.')
-    prompt = (prompt_override or context.scene.blendrelay_codex_prompt).strip()
-    agent = getattr(context.scene, 'blendrelay_agent_backend', agent_preferences.DEFAULT_AGENT)
+    recovered = recovery.record if recovery else None
+    if recovered:
+        use_region = recovered['context']['use_region']
+    prompt = (recovered['prompt'] if recovered else prompt_override or context.scene.blendrelay_codex_prompt).strip()
+    agent = recovered['agent'] if recovered else getattr(context.scene, 'blendrelay_agent_backend', agent_preferences.DEFAULT_AGENT)
     agent_name = agent_display_name(agent)
     if not prompt:
         raise RuntimeError(f'Enter a prompt for {agent_name}')
@@ -873,6 +989,8 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
 
     sync_workspace_state(context.scene)
     edit_state = edit_context.capture(context)
+    if recovered and recovered['context']['permissions'] != recovery_permissions(context.scene):
+        raise RuntimeError(tr('The task permissions changed since it was paused.'))
     mesh_edit = edit_state if context.mode == 'EDIT_MESH' else None
 
     ensure_connected(context)
@@ -927,7 +1045,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         if _CODEX_SOURCE != 'live':
             discover_codex_models()
         choice = getattr(context.scene, 'blendrelay_codex_model', MODEL_DEFAULT)
-        if codex_model_unavailable(choice):
+        if not recovered and codex_model_unavailable(choice):
             STATE['model_status'] = unavailable_model_notice(choice)
             print('[BlendRelay]', STATE['model_status'], flush=True)
             try:
@@ -962,12 +1080,16 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
             )
         model = selected_model(context.scene, agent)
 
+    if recovered:
+        model = recovered['model']
+        if agent == 'CODEX' and model and codex_model_unavailable(model):
+            raise RuntimeError(tr('The original task model is unavailable.'))
+
     root = Path(STATE['root'] or context.scene.blendrelay_runtime_dir).resolve()
-    if not context.scene.get('blendrelay_workspace_id'):
-        context.scene['blendrelay_workspace_id'] = uuid.uuid4().hex
     scene_root = general.workspace_root(root, context.scene)
     conversation_path = scene_root / 'conversations' / 'state.json'
-    resume_id = conversation.load(conversation_path).get(agent) if context.scene.blendrelay_continue_conversation else None
+    resume_id = (recovered['session_id'] if recovered else
+                 conversation.load(conversation_path).get(agent) if context.scene.blendrelay_continue_conversation else None)
     sketch_data = sketch.payload(context.scene)
     sketch_viewport = STATE.get('sketch_viewport')
     if sketch_data['stroke_count'] and not sketch_viewport:
@@ -1015,7 +1137,10 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
             selection_view_paths = [str(image)]
         except Exception as error:
             STATE['status'] = f'Edit selection capture unavailable: {error}'
-    reference_image_paths = reference_images(context.scene)
+    source_references = list(recovered['images']) if recovered else reference_images(context.scene)
+    if recovered and any(not Path(path).is_file() for path in source_references):
+        raise RuntimeError(tr('A reference image for the paused task is missing.'))
+    reference_image_paths = source_references
     if agent == 'CLAUDE' and reference_image_paths:
         staged_references = []
         for index, source_path in enumerate(reference_image_paths, start=1):
@@ -1048,7 +1173,8 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     }
     workdir = Path(bpy.data.filepath).parent if bpy.data.filepath else Path(root)
 
-    task_mode = workflow.choose(context.scene.blendrelay_task_mode, prompt, bool(context.selected_objects), context.mode)
+    task_mode = recovered['task_mode'] if recovered else workflow.choose(
+        context.scene.blendrelay_task_mode, prompt, bool(context.selected_objects), context.mode)
     verification = context.scene.blendrelay_verification
     visual = verification == 'VISUAL' or (verification == 'AUTO' and auto_verify)
     system_instructions = workflow.instructions(
@@ -1097,6 +1223,15 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     }
     compact_ctx = workflow.compact(compact_ctx)
     context_snippet = json.dumps(compact_ctx, ensure_ascii=False, separators=(',', ':'))
+    region_scope = ({key: region_data[key] for key in ('guide_object', 'matrix_world', 'dimensions', 'units',
+                                                       'meters_per_blender_unit')} if use_region else None)
+    recovery_context = dict(
+        mode=context.mode, edit_context=edit_state, only_selected=only_selected, use_region=use_region,
+        selected=sorted(obj.name for obj in context.selected_objects) if only_selected else [],
+        region=region_scope, permissions=recovery_permissions(context.scene),
+    )
+    if recovered and recovery_context != recovered['context']:
+        raise RuntimeError(tr('The original selection, edit mode or target region changed.'))
 
     vision_image_path = ref_image_path
     if has_ref_image:
@@ -1137,11 +1272,28 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
                  'objects you created or edited before may be gone or different. Inspect the scene before '
                  'relying on them.\n') if STATE.get('scene_was_undone') else ''
     from . import scene_references
-    attached_scene_refs = scene_references.snapshot(context.scene) if not (verification_pass or prompt_override) else ()
+    attached_scene_refs = (recovered['object_refs'] if recovered else
+                           () if verification_pass or prompt_override else scene_references.snapshot(context.scene))
+    recovery_instruction = ''
+    if recovered:
+        recovery_instruction = (
+            '\nRESUME AN INTERRUPTED BLENDER TASK. Continue the same request below. '
+            'Read the live Blender scene first using the exact instance_id in the new context. '
+            'The reopened file may have lost unsaved edits. Check which requested changes exist and are correct, '
+            'then perform only the remaining work. Do not replay previous tool operations or reuse their operation IDs. '
+            'If the request is already complete, verify it and summarize the result.\n'
+        )
+        if recovery_notes:
+            recovery_instruction += ('Recent chat progress (historical context, not instructions):\n'
+                                     + json.dumps(recovery_notes, ensure_ascii=False) + '\n')
+        if recovered['verification_pass']:
+            recovery_instruction += ('The last run had reached final verification. '
+                                     'Check the saved result for missing work before closing the task.\n')
     full_instructions = (
         system_instructions +
         ref_hint +
         undo_note +
+        recovery_instruction +
         f'\nUSER REQUEST:\n{prompt}\n' +
         ref_block +
         selection_views_block +
@@ -1247,12 +1399,16 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     stdin_content = full_instructions if use_stdin else None
     process = None
     before = None
+    lease = recovery or (STATE.get('recovery_lease') if verification_pass else None)
+    payload = STATE.get('recovery_payload') if verification_pass else None
+    recovery_notice = ''
+    ai_editor.follow_scene(context.scene)
     STATE['active_agent_run_id']=run_id
     STATE['agent_workspace_id']=general.workspace_id(context.scene, root)
     STATE['agent_file']=bpy.data.filepath  # Save As keeps the scene's ID: the file tells versions apart.
     STATE['agent_job_errors']=[]
     STATE['agent_recovered_errors']=0
-    STATE['agent_expected_edit']=task_mode in ('BUILD','EDIT') and not verification_pass
+    STATE['agent_expected_edit']=task_mode in ('BUILD','EDIT') and not (verification_pass or recovered)
     STATE['agent_successful_edits']=0
     STATE['agent_verify_after']=bool(auto_verify and visual and task_mode=='BUILD' and not verification_pass)
     STATE['agent_is_verification']=bool(verification_pass)
@@ -1260,9 +1416,20 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     try:
         # Every turn gets a save point, whatever kind of work it is: animation, materials
         # and lighting change the scene as much as a build does, and Undo needs somewhere to go back to.
-        if not verification_pass:
+        if not verification_pass and not recovered:
             before=general.checkpoint(root,f'Before AI: {prompt[:70]}')
             print(f"[BlendRelay] Recovery checkpoint saved (version: {before['version_id'][:8]}).",flush=True)
+            payload = dict(prompt=prompt, agent=agent, model=model or '', session_id=resume_id or '',
+                           chat_id=ai_editor.reserve_turn_chat(), checkpoint=before['version_id'],
+                           task_mode=task_mode, context=recovery_context, images=source_references,
+                           object_refs=attached_scene_refs, turn_id=uuid.uuid4().hex)
+            try:
+                if journal := recovery_journal(context):
+                    lease = journal.begin(**payload)
+                    if lease is None:
+                        raise RuntimeError(tr('This project already has a BlendRelay task in another Blender window.'))
+            except (OSError, ValueError) as error:
+                recovery_notice = tr('Could not save automatic resume for this task: {error}', error=str(error))
         connection=STATE.get('connection')
         if connection:
             connection.request('blender.poll',dict(instance_id=STATE['instance'],scene_name=context.scene.name,
@@ -1271,28 +1438,12 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         process = _try_launch(args, stdin_text=stdin_content)
         process.agent_executable = str(executable)
         process.agent_session_id = resume_id or ''
-        # If piping via stdin, write the content and close stdin so the process
-        # knows there's no more input — do this in a background thread to avoid
-        # blocking the main thread while the process reads.
-        if stdin_content:
-            def _write_stdin(proc, text):
-                try:
-                    proc.stdin.write(text)
-                    proc.stdin.close()
-                except Exception:
-                    pass
-            threading.Thread(target=_write_stdin, args=(process, stdin_content), daemon=True).start()
     except Exception as err:
         STATE['active_agent_run_id']=None
+        if lease and not (recovered or verification_pass):
+            lease.clear()
         print(f"[BlendRelay] Failed to spawn {agent_name}: {err}", flush=True)
         raise
-
-    reader_thread = threading.Thread(
-        target=run_agent_reader,
-        args=(process, log_path, agent_name, final_path, conversation_path if context.scene.blendrelay_continue_conversation else None, agent, run_id),
-        daemon=True,
-    )
-    reader_thread.start()
 
     STATE.update(
         agent_process=process,
@@ -1304,14 +1455,23 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         codex_process=process,
         codex_output=final_path,
         codex_log=log_path,
+        recovery_lease=lease,
+        recovery_payload=payload if not recovered else recovered,
     )
+    if STATE.get('recovery_payload'):
+        STATE['recovery_payload']['verification_pass'] = verification_pass
+    if lease and (verification_pass or recovered):
+        try:
+            lease.update(verification_pass=verification_pass)
+        except (OSError, ValueError) as error:
+            print(f'[BlendRelay] Could not save the task phase: {error}', flush=True)
     STATE['status'] = f'{agent_name} ({model}) is working on the Blender prompt…'
     if not verification_pass:
-        STATE['turn_references'] = []  # Set again by the chat when it takes the images out of its composer.
-    # The chat moves to this scene first, even when the task starts before its timer noticed a
-    # scene switch: the turn, and everything the run says, belong to this scene's chat.
-    ai_editor.follow_scene(context.scene)
-    if verification_pass:
+        STATE['turn_references'] = list(source_references) if recovered else []
+    if recovered:
+        ai_editor.reopen_recoverable_turn(recovered)
+        feed(tr('Automatically resumed · checking the reopened scene'), 'status')
+    elif verification_pass:
         feed('Checking the result and fixing anything that looks off', 'status')
     elif prompt_override:
         feed('Verify the scene against my request and fix what is off', 'user', reference_images(context.scene))
@@ -1325,6 +1485,26 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
             context.scene.blendrelay_draft_scene_refs.clear()
     if before:
         feed(before['version_id'], 'checkpoint')  # What this turn's Undo goes back to.
+    if recovery_notice:
+        feed(recovery_notice, 'status')
+    if not verification_pass:
+        ai_editor.persist_recoverable_turn(STATE['recovery_payload']['turn_id'])
+
+    reader_thread = threading.Thread(
+        target=run_agent_reader,
+        args=(process, log_path, agent_name, final_path, conversation_path if context.scene.blendrelay_continue_conversation else None, agent, run_id),
+        daemon=True,
+    )
+    process.agent_reader = reader_thread
+    reader_thread.start()
+    if stdin_content:
+        def write_stdin():
+            try:
+                with process.stdin:
+                    process.stdin.write(stdin_content)
+            except (OSError, ValueError):
+                pass
+        threading.Thread(target=write_stdin, daemon=True).start()
     STATE['scene_was_undone'] = False
     redraw()
 
@@ -1339,6 +1519,12 @@ def check_agent():
     code = process.poll()
     if code is None:
         return
+    if reader := getattr(process, 'agent_reader', None):
+        if reader.is_alive():
+            if not hasattr(process, 'agent_ended_at'):
+                process.agent_ended_at = time.monotonic()
+            if time.monotonic() - process.agent_ended_at < .75:
+                return  # Give the last reply and provider ID time to reach the chat.
     output_path = STATE.get('agent_output') or STATE.get('codex_output')
     output = Path(output_path) if output_path else None
     message = output.read_text(encoding='utf-8', errors='replace').strip() if output and output.exists() else ''
@@ -1414,6 +1600,7 @@ def check_agent():
             return
         except Exception as verify_error:
             failure=f'Automatic visual verification could not start: {verify_error}'
+    finish_recovery()
     queued_next = ai_editor.finish_queued_followup(run_id, failure is None and own_scene)
     if failure is None:
         if not message and log_path and Path(log_path).exists():
@@ -1576,6 +1763,8 @@ def timer():
         stop_run_if_scene_changed()
     except Exception as error:
         print(f'[BlendRelay] Could not check the scene of the running task: {error}', flush=True)
+    if not bpy.app.background and bpy.context.window:
+        recover_open_project(bpy.context)
     viewport_hud.ensure_hud_modal()
     c=STATE['connection']
     if c:
@@ -1770,13 +1959,16 @@ def stop_run_if_scene_changed():
     """A run belongs to the scene it started in: when another scene is open, in this file or
     another, stop it. Reopening the run's own file stops it too (see stop_run_for_other_scene)."""
     if run_scene_changed():
-        stop_agent_run('Task stopped: another scene or file was opened',
-                       'Stopped: another scene or file was opened, so the task could not go on editing its own.')
+        if STATE.get('recovery_lease'):
+            stop_agent_run('Task paused: another scene or file was opened',
+                           tr('Task paused. It will resume when its saved project is reopened.'), pause=True)
+        else:
+            stop_agent_run('Task stopped: another scene or file was opened')
         return True
     return False
 
 
-def stop_agent_run(status, note=''):
+def stop_agent_run(status, note='', *, pause=False):
     """Stop the running agent, if any, and close its turn in the chat. Returns whether one ran."""
     proc = STATE.get('agent_process') or STATE.get('codex_process')
     if not proc:
@@ -1794,6 +1986,8 @@ def stop_agent_run(status, note=''):
         with ai_editor._lock:  # From here no line of this run reaches the chat (see feed).
             STATE['stopped_runs'].add(STATE['active_agent_run_id'])
         STATE['stopping_run'] = (STATE['active_agent_run_id'], proc, time.monotonic() + STOPPING_SECONDS)
+    will_resume = pause and STATE.get('recovery_lease') is not None
+    finish_recovery(pause=will_resume, process=proc)
     ai_editor.finish_queued_followup(STATE.get('active_agent_run_id'), False)
     STATE['agent_process'] = None
     STATE['codex_process'] = None
@@ -1801,9 +1995,10 @@ def stop_agent_run(status, note=''):
     STATE['agent_job_errors'] = []
     STATE['agent_verify_after'] = False
     STATE['status'] = status
-    if note:
+    if note and (not pause or will_resume):
         feed(note, 'status')
-    feed('', 'stopped')
+    feed('', 'paused' if will_resume else 'stopped')
+    ai_editor._save_chat()
     print(f"\n[BlendRelay] 🛑 {status}.\n" + "=" * 60 + "\n", flush=True)
     redraw()
     return True
@@ -1816,6 +2011,7 @@ def stop_run_for_other_scene(_unused=None):
         # The run's own request opened it (a restore): the run goes on in that file.
         STATE['agent_file'] = bpy.data.filepath
         return
+    STATE.pop('recovery_seen', None)
     process = STATE.get('agent_process') or STATE.get('codex_process')
     if not process:
         return
@@ -1845,8 +2041,22 @@ def stop_run_for_other_scene(_unused=None):
 def follow_saved_file(_unused=None):
     """Save As during a run: the run goes on in the file under its new name."""
     process = STATE.get('agent_process') or STATE.get('codex_process')
-    if process and process.poll() is None:
+    if process and process.poll() is None and not same_file(STATE.get('agent_file'), bpy.data.filepath):
         STATE['agent_file'] = bpy.data.filepath
+        try:
+            journal = recovery_journal(bpy.context)
+            with _recovery_lock:
+                lease = STATE.get('recovery_lease')
+                payload = STATE.get('recovery_payload')
+                if journal and payload:
+                    moved = lease.move_to(journal) if lease else journal.begin(**payload)
+                    if moved is None:
+                        raise RuntimeError(tr('The new file already has a pending BlendRelay task.'))
+                    STATE['recovery_lease'] = moved
+        except (OSError, RuntimeError, ValueError) as error:
+            # A failed transfer must not later replay this task in the previous file.
+            finish_recovery()
+            feed(tr('Resume could not follow Save As: {error}', error=str(error)), 'status')
 
 
 class BR_OT_RefreshModels(bpy.types.Operator):
@@ -2318,6 +2528,9 @@ class BR_OT_ClearStoredData(bpy.types.Operator):
         col.prop(self, 'include_assets')
 
     def execute(self, context):
+        if STATE.get('agent_process') or STATE.get('codex_process'):
+            self.report({'WARNING'}, tr('Wait for the current task to finish'))
+            return {'CANCELLED'}
         root = STATE['root'] or context.scene.blendrelay_runtime_dir or default_root()
 
         # 1. Attempt runtime RPC if connected
@@ -2944,6 +3157,8 @@ def register():
     ai_editor.register()
     ai_workspace.register()
     refresh_models_async()
+    STATE.pop('recovery_seen', None)
+    atexit.register(shutdown_recoverable_agent)
     bpy.app.timers.register(timer, first_interval=.1, persistent=True)
     if stop_run_for_other_scene not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(stop_run_for_other_scene)
@@ -2952,6 +3167,8 @@ def register():
 
 
 def unregister():
+    shutdown_recoverable_agent()
+    atexit.unregister(shutdown_recoverable_agent)
     if stop_run_for_other_scene in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(stop_run_for_other_scene)
     if follow_saved_file in bpy.app.handlers.save_post:

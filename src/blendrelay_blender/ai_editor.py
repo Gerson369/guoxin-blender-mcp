@@ -186,12 +186,13 @@ def add_activity(text, kind='text', images=None, label='', ref='', current=None)
         elif kind == 'usage':
             if text:
                 _turn['usage'] = text
-        elif kind in ('end', 'failed', 'stopped'):
+        elif kind in ('end', 'failed', 'stopped', 'paused'):
             if not _turn['open']:
                 return
             took = _duration(now - _turn['start'])
             label = {'end': f'Finished in {took}', 'failed': f'Failed after {took}',
-                     'stopped': f'Stopped after {took}'}[kind]
+                     'stopped': f'Stopped after {took}',
+                     'paused': tr('Paused · reopen this project to continue')}[kind]
             if _turn['usage']:
                 label += ' · ' + _turn['usage']
             _items.append(dict(kind='footer', text=label, state=kind, checkpoint=_turn['checkpoint']))
@@ -355,7 +356,7 @@ def _show_chat(key, folder, data):
     items = list(data['items']) if data else []
     if data and data.get('interrupted'):
         # Blender closed, or another file was opened, while the agent was still working.
-        items.append(dict(kind='footer', text=tr('Interrupted'), state='stopped', checkpoint=data.get('checkpoint', '')))
+        items.append(dict(kind='footer', text=tr('Interrupted'), state='paused', checkpoint=data.get('checkpoint', '')))
     with _lock:
         _items[:] = items
         _turn.update(start=0.0, usage='', open=False, checkpoint='', thinking='')
@@ -414,6 +415,56 @@ def shown_chat():
 def follow_scene(scene):
     """Show `scene`'s chat now, rather than at the next tick. Main thread only."""
     _sync_chat(scene)
+
+
+def reserve_turn_chat():
+    if not _chat['id']:
+        _chat.update(id=chat_store.new_id(), created=time.time())
+    return _chat['id']
+
+
+def persist_recoverable_turn(turn_id):
+    with _lock:
+        user = next((item for item in reversed(_items) if item['kind'] == 'user'), None)
+        if user is not None:
+            user['recovery_turn'] = turn_id
+            _chat.update(dirty=True, changed=time.time())
+    _save_chat()
+
+
+def recovery_history(folder, record):
+    """Validate the exact unfinished turn and return only its recent progress."""
+    current = chat_store.index(folder)['current']
+    data = chat_store.load(folder, record['chat_id'])
+    if current != record['chat_id'] and (current or data):
+        raise ValueError(tr('A different chat was opened. The previous task stayed paused.'))
+    if not data:
+        return ''
+    items = data['items']
+    last = next((index for index in range(len(items) - 1, -1, -1) if items[index]['kind'] == 'user'), -1)
+    if last < 0 or items[last].get('recovery_turn') != record['turn_id']:
+        raise ValueError(tr('The previous turn could not be matched to its chat.'))
+    tail = items[last + 1:]
+    if any(item['kind'] == 'footer' and item.get('state') != 'paused' for item in tail):
+        raise ValueError(tr('The previous turn already ended.'))
+    return '\n'.join(item['text'][-600:] for item in tail[-16:]
+                     if item['kind'] == 'text' and isinstance(item.get('text'), str))[-3600:]
+
+
+def reopen_recoverable_turn(record):
+    """Reuse the earlier turn and Undo checkpoint without adding a second user message."""
+    with _lock:
+        while _items and _items[-1]['kind'] == 'footer' and _items[-1].get('state') == 'paused':
+            _items.pop()
+        last = next((item for item in reversed(_items) if item['kind'] == 'user'), None)
+        if not last or last.get('recovery_turn') != record['turn_id']:
+            _items.append(dict(kind='user', text=record['prompt'], images=list(record['images']),
+                               recovery_turn=record['turn_id']))
+        now = time.time()
+        _chat.update(id=record['chat_id'], created=_chat['created'] or now, dirty=True, changed=now)
+        _turn.update(start=now, usage='', open=True, checkpoint=record['checkpoint'], thinking='')
+    STATE['scroll'] = 0.0
+    tag_redraw()
 
 
 def new_chat():
