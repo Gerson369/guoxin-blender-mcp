@@ -421,8 +421,8 @@ class BR_OT_UnpackGameAsset(bpy.types.Operator):
 
 class BR_OT_RecenterGameAsset(bpy.types.Operator):
     bl_idname = 'blendrelay.recenter_game_asset'
-    bl_label = 'Organize Origins'
-    bl_description = 'Centre whole assets at their foundations and loose meshes at their geometry'
+    bl_label = 'Set Center Cursor'
+    bl_description = 'Move the origin, transform gizmo, and 3D cursor to the foundation centre or mesh centre'
     bl_options = {'UNDO'}
 
     @classmethod
@@ -495,7 +495,7 @@ def draw_actions(layout, context, *, in_panel=False):
     root = asset_root(context.active_object)
     layout.operator(BR_OT_OrganizeGameAsset.bl_idname,
                     text=tr('Select Whole Asset' if root else 'Organize as Game Asset'), icon='OUTLINER_OB_EMPTY')
-    layout.operator(BR_OT_RecenterGameAsset.bl_idname, text=tr('Organize Origins'), icon='PIVOT_BOUNDBOX')
+    layout.operator(BR_OT_RecenterGameAsset.bl_idname, text=tr('Set Center Cursor'), icon='PIVOT_BOUNDBOX')
     if root:
         if in_panel:
             layout.operator(asset_check.BR_OT_CheckGameAsset.bl_idname, text=tr('Check Game Asset'), icon='VIEWZOOM')
