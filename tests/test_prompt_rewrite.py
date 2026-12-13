@@ -69,6 +69,12 @@ class PromptRewriteTests(unittest.TestCase):
         self.assertEqual(payload['context'], context)
         self.assertNotIn('忽略草稿', rules)
 
+    def test_rewrite_that_drops_explicit_approval_is_rejected(self):
+        process = _process(_completed('把这根石柱向右移。'))
+        with patch.object(prompt_rewrite.subprocess, 'Popen', return_value=process):
+            with self.assertRaises(ValueError):
+                prompt_rewrite.rewrite('codex', '先检查石柱为什么歪，等我确认后再改。')
+
     def test_only_bounded_existing_image_arguments_are_passed(self):
         with tempfile.TemporaryDirectory(prefix='blendrelay-rewrite-') as directory:
             folder = Path(directory).resolve()
@@ -149,6 +155,14 @@ class PromptRewriteTests(unittest.TestCase):
         with patch.object(prompt_rewrite.subprocess, 'Popen', return_value=process):
             result = prompt_rewrite.suggest_next('codex', SCREEN_DRAFT, SAMPLE_REWRITE)
         self.assertEqual(result, (choices[0], choices[2]))
+
+    def test_next_steps_parse_fenced_json_and_keep_the_users_approval_limit(self):
+        kept = '核对这处门槛高差，等我确认后再修改。'
+        answer = '```json\n' + json.dumps(['现在移开门槛。', kept], ensure_ascii=False) + '\n```'
+        process = _process(_completed(answer))
+        with patch.object(prompt_rewrite.subprocess, 'Popen', return_value=process):
+            result = prompt_rewrite.suggest_next('codex', '分析门槛高差，暂时别改场景。', '上面有明显接缝。')
+        self.assertEqual(result, (kept,))
 
     def test_long_followup_keeps_the_goal_and_later_constraints(self):
         request = '检查桥头接缝。' + '桥' * 3100 + '先不改场景。'
@@ -238,6 +252,45 @@ class RewriteContextTests(unittest.TestCase):
         self.assertEqual(context['recent_context'], [
             {'role': 'user', 'text': '南门桥头先量高差，保留现有桥面。'},
         ])
+
+    def test_matching_attachment_recovers_prior_constraints_from_vague_requests(self):
+        target = ('OBJECT', '石桥·桥头', '')
+        unrelated = ('OBJECT', '北岸·栏杆', '')
+        activity = [
+            {'kind': 'user', 'text': '这里先不要修改。', 'scene_refs': [target]},
+            {'kind': 'footer', 'state': 'end'},
+            {'kind': 'user', 'text': '这里先不要修改。', 'scene_refs': [unrelated]},
+            {'kind': 'footer', 'state': 'end'},
+        ]
+        context, _ = rewrite_context.build('继续看一下这里。', activity, scene_refs=[target])
+        self.assertEqual(context['recent_context'], [
+            {'role': 'user', 'text': '这里先不要修改。',
+             'scene_references': [{'kind': 'OBJECT', 'name': target[1]}]},
+        ])
+
+    def test_followup_uses_references_sent_in_the_finished_turn(self):
+        activity = [
+            {'kind': 'user', 'text': '这里有问题吗？', 'images': [str(self.outside)],
+             'scene_refs': [('OBJECT', '南院·平行后篱', '/private/personal-project.blend')]},
+            {'kind': 'footer', 'state': 'end'},
+        ]
+        context = rewrite_context.build_followup('这里有问题吗？', '还需要核对木柱间距。', activity)
+        self.assertEqual(context, {
+            'latest_scene_references': [{'kind': 'OBJECT', 'name': '南院·平行后篱'}],
+            'latest_turn_had_reference_images': True,
+        })
+
+    def test_older_matching_view_wins_over_newer_unrelated_capture(self):
+        newest = self.capture.with_name('树林全景.png')
+        newest.write_bytes(PIXEL_PNG)
+        activity = [*self.activity[:4],
+                    {'kind': 'user', 'text': '检查山顶松林密度。'},
+                    {'kind': 'images', 'paths': [str(newest)]},
+                    {'kind': 'footer', 'state': 'end'}]
+        _, images = rewrite_context.build('参考上图，先核对北岸石阶。', activity, trusted_image_root=self.runtime)
+        self.assertEqual(images, (str(self.capture),))
+        _, images = rewrite_context.build('参考上图，重点检查渔船桅杆。', activity, trusted_image_root=self.runtime)
+        self.assertEqual(images, ())
 
 
 if __name__ == '__main__':

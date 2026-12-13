@@ -4,6 +4,7 @@ import base64
 from pathlib import Path
 import sys
 from time import monotonic, sleep
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import bpy
@@ -114,6 +115,36 @@ def verify(folder):
 
     assert focus.matrix_world == original_matrix and len(ai_editor.activity()) == expected_turns
     print('PASS draft optimization, restore, clearing, stale chat/image/scope rejection, no scene task')
+
+    # The completed turn's target belongs to the resulting suggestion, even if
+    # the current draft and Blender selection change while the agent works.
+    ai_editor.add_activity('这里的情况，只检查。', 'user', scene_refs=(('OBJECT', focus.name, ''),))
+    reply = '还没有核对石块和地面的接触。'
+    ai_editor.add_activity(reply, 'final')
+    ai_editor.add_activity('', 'end')
+    scene.blendrelay_codex_prompt = ''
+    choice = f'只检查「{focus.name}」和地面的接触情况。'
+    with (
+        patch.dict(ai_editor.STATE, handler=object()),
+        patch.object(ai_editor.threading, 'Thread', side_effect=lambda *, target, **_: SimpleNamespace(start=target)),
+        patch.object(setup_check, 'find_executable', return_value='/fixture/codex'),
+        patch.object(prompt_rewrite, 'suggest_next', return_value=(choice,)) as suggest,
+    ):
+        scope = dict(only_selected=True, selected=['另一处已离开的选择'])
+        ai_editor.schedule_followups(scene, reply, scope)
+        suggest.assert_not_called()
+        bridge_ui.set_reference_images(scene, ())
+        scene.blendrelay_draft_scene_refs.clear()
+        scope['selected'] = [focus.name]
+        ai_editor.schedule_followups(scene, reply, scope)
+        hints = suggest.call_args.kwargs['context']
+        assert hints['latest_scene_references'] == [{'kind': 'OBJECT', 'name': focus.name}]
+        assert hints['scene_scope']['selected_objects'] == (focus.name,)
+        ai_editor._poll_followups(scene)
+        assert ai_editor._visible_followups(scene) == (choice,)
+        scene.blendrelay_only_selected = False
+        assert not ai_editor._visible_followups(scene)
+    print('PASS next-step uses the completed turn references and respects the captured selection')
 
 
 if __name__ == '__main__':

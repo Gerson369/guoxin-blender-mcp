@@ -249,6 +249,8 @@ class GroundPlan:
 
 
 def ground_plan(context, obj, *, extra_excluded=(), update=True, dependable_ground_only=False, ground=None):
+    from . import scatter_ground
+
     if (obj is None or not obj.visible_get(view_layer=context.view_layer)
             or (obj.type != 'MESH' and assets.asset_root(obj) != obj)):
         raise ValueError('Select a movable mesh or organized asset in Object Mode.')
@@ -273,7 +275,6 @@ def ground_plan(context, obj, *, extra_excluded=(), update=True, dependable_grou
     if not points:
         raise ValueError('The asset footing could not be sampled.')
     if ground is not None and not is_stair:
-        from . import scatter_ground
         soil, water = scatter_ground._surfaces(context, (ground,), excluded)
         hits = [scatter_ground._terrain_height(soil, water, point, units,
                                                depth_m=scatter_ground.EXPLICIT_DOWNWARD_REACH_M,
@@ -286,18 +287,22 @@ def ground_plan(context, obj, *, extra_excluded=(), update=True, dependable_grou
             raise ValueError('Terrain blocks the vertical path')
         heights = [height if reason != 'steep' else None for height, reason in hits]
     else:
-        supports = surfaces_available(footing, points, depsgraph, units, excluded)
+        supports = [support for support in surfaces_available(footing, points, depsgraph, units, excluded)
+                    if not scatter_ground.is_water_surface(support[0].original)]
         if ground is not None:
             supports = [support for support in supports if support[0].original == ground]
         elif dependable_ground_only:
             from .smart_ground import is_ground_surface
             supports = [support for support in supports if is_ground_surface(support[0].original)]
         heights = [support_height(supports, point, .12 / units, 1.62 / units) for point in points]
+        water = scatter_ground.water_surfaces(context, excluded)
     deltas = [height - point.z for point, height in zip(points, heights) if height is not None]
     required_fraction = .85 if is_stair else .65
     if len(deltas) < max(1, len(points) * required_fraction):
         raise ValueError('No dependable ground was found under the selected asset.')
     dz = max(deltas)
+    if any(scatter_ground.submerged(water, point + UP * dz, units) for point in points):
+        raise ValueError('Chosen ground under the model is submerged.' if ground is not None else 'Under water')
     spread = (max(deltas) - min(deltas)) * units
     if is_stair:
         if min(deltas) * units >= -asset_check.SUPPORT_TOLERANCE_M:

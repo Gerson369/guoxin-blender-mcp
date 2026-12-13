@@ -7,7 +7,7 @@ import bpy
 from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from blendrelay_blender import road_detour_surface as surface, route_auto, route_probe
+from blendrelay_blender import road_detour_surface as surface, route_auto, route_check, route_probe
 
 
 def plane(name, vertices, faces, material=None):
@@ -69,10 +69,35 @@ def check_pinned_road(context, material):
     bpy.data.objects.remove(roof, do_unlink=True)
 
 
+def check_obsolete_preview(context, material):
+    road = rectangle('Village Road', 25, 35, -5, 5, .022, material)
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(30, 0, .62))
+    fence = context.active_object
+    fence.name, fence.dimensions = 'Fence', (.18, 1.4, 1.24)
+    line = points((27, 0, .022), (33, 0, .022))
+    context.view_layer.update()
+    review = route_check._store_review(context, line, road.name)
+    assert route_check._preview_detour(context, review), review.detour_note
+    before = set(context.scene.objects)
+    fence.location.y = 4.5
+    try:
+        route_check._apply_detour(context, review)
+    except ValueError as error:
+        assert str(error) == 'The route issue changed. Recheck the route.'
+    else:
+        raise AssertionError('A detour was applied to an obstruction that had moved away.')
+    assert review.detour is None and not review.result.issues
+    assert set(context.scene.objects) == before
+    for obj in (fence, road):
+        bpy.data.objects.remove(obj, do_unlink=True)
+
+
 def main():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     context = bpy.context
     mat = bpy.data.materials.new('土路 · 实体显示')
+    route_check.register()
+    check_obsolete_preview(context, mat)
     terrain = rectangle('地形', -7, 7, -5, 5, 0)
     road = rectangle('雨渡驿 · 村道夯土（可选）', -7, 7, -1, 1, .022, mat)
     bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, .62))

@@ -26,8 +26,12 @@ class Detour:
     bypass: tuple
     result: route_probe.Result
     width_m: float
-    obstacle: str
+    issue: route_probe.Issue
     road_names: tuple
+
+    @property
+    def obstacle(self):
+        return self.issue.obstacle
 
 
 def _slice(stations, distances, start, end):
@@ -302,5 +306,5 @@ def plan(context, points, result=None, *, target=None, road_names=(), road_conta
         if any(issue.start_m < left + verified.length_m + .02 and issue.end_m > left - .02
                for issue in review.issues):
             continue
-        return Detour(proposed, original, bypass, review, checked_width, obstacle.obstacle, road_names)
+        return Detour(proposed, original, bypass, review, checked_width, obstacle, road_names)
     return None

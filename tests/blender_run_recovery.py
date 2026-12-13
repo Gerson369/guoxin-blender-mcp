@@ -6,6 +6,7 @@ blender --background --factory-startup --offline-mode --disable-autoexec \
   --python-exit-code 1 --python tests/blender_run_recovery.py -- reopen DISPOSABLE_DIRECTORY
 """
 
+import base64
 import io
 import json
 from pathlib import Path
@@ -23,6 +24,8 @@ from blendrelay_blender import run_recovery, scene_references
 
 SESSION = 'e87d6e90-eeaf-4013-abcb-ef0867286ae1'
 PROMPT = 'Inspect the fixture geometry and report current progress.'
+QUEUED = '继续检查这个模型，但保留原材料。'
+PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNImXYCAAMkAcMgVWSjAAAAAElFTkSuQmCC'
 
 
 class AgentInput(io.StringIO):
@@ -82,7 +85,7 @@ def main(phase, folder):
     ui.viewport_hud.ensure_hud_modal = lambda: None
     ui.ensure_connected = lambda context=None: True
     ui._CODEX_SOURCE = 'live'
-    ai_editor.schedule_followups = lambda *_args: None
+    ai_editor.schedule_followups = lambda *_args, **_kwargs: None
     scene_references.register()
     ui.register()
     ui.STATE.update(root=str(data), online=True)
@@ -90,6 +93,7 @@ def main(phase, folder):
     project = folder / 'project.blend'
     copy = folder / 'same-id-save-copy.blend'
     unrelated = folder / 'unrelated.blend'
+    queue_image = folder / 'queued-reference.png'
     if phase == 'seed':
         (folder / 'fake-codex').touch()
 
@@ -135,6 +139,17 @@ def main(phase, folder):
             assert scene.get('blendrelay_workspace_id')
             save(copy, duplicate=True)
             start()
+            scene.blendrelay_codex_prompt = '这条排队补充已经撤回。'
+            assert ai_editor._queue_followup(bpy.context)
+            removed, = ai_editor._queued_for(scene)
+            assert ai_editor._return_queued_followup(bpy.context, removed['id'])
+            assert not ui.STATE['recovery_lease'].record['followups']
+            queue_image.write_bytes(base64.b64decode(PNG))
+            scene.blendrelay_codex_prompt = QUEUED
+            ui.set_reference_images(scene, (queue_image,))
+            scene_references.attach(scene, (scene.objects['Saved Cube'],))
+            assert ai_editor._queue_followup(bpy.context)
+            assert not scene.blendrelay_codex_prompt and not ui.reference_images(scene)
             # Let the real reader consume the session identifier with the run still active.
             deadline = monotonic() + 5
             while history[-1].agent_session_id != SESSION and monotonic() < deadline:
@@ -152,6 +167,9 @@ def main(phase, folder):
             assert history[0].poll() is not None
             pending = slot.claim()
             assert pending is not None and pending.record['session_id'] == SESSION
+            followup, = pending.record['followups']
+            assert followup['draft'] == QUEUED and followup['attachments'] == [str(queue_image)]
+            assert followup['scene_refs'] == [['OBJECT', 'Saved Cube', '']]
             pending.release()
             print('PASS seed clean exit preserved one in-flight run and did not save the unsaved scene change', flush=True)
             return
@@ -160,7 +178,7 @@ def main(phase, folder):
         # workspace ID alone. Only opening the original project can continue it.
         open_file(unrelated)
         open_file(copy)
-        assert not history
+        assert not history and not ai_editor._queued_for(bpy.context.scene)
         open_file(project)
         assert len(history) == 1
         identity = general.known_workspace_id(bpy.context.scene, data)
@@ -170,6 +188,10 @@ def main(phase, folder):
         assert 'resume' in resumed.args and resumed.args[resumed.args.index('resume') + 1] == SESSION
         assert 'Saved Cube' in bpy.data.objects and 'Unsaved Geometry' not in bpy.data.objects
         assert sum(item['kind'] == 'user' for item in ai_editor.activity()) == 1
+        followup, = ai_editor._queued_for(bpy.context.scene)
+        assert followup['draft'] == QUEUED and followup['run'] == ui.STATE['active_agent_run_id']
+        assert followup['attachments'] == (str(queue_image),)
+        assert followup['scene_refs'] == (('OBJECT', 'Saved Cube', ''),)
         ui.recover_open_project(bpy.context)
         ui.recover_open_project(bpy.context)
         assert len(history) == 1
@@ -180,13 +202,35 @@ def main(phase, folder):
         open_file(unrelated)
         assert resumed.poll() is not None and old in ui.STATE['stopped_runs']
         assert len(history) == 1 and slot.path.is_file()
+        assert not ai_editor._queued_for(bpy.context.scene)
         open_file(project)
         assert len(history) == 2
+        followup, = ai_editor._queued_for(bpy.context.scene)
+        assert followup['run'] == ui.STATE['active_agent_run_id']
+        ai_editor._poll_queued_followup(bpy.context)
+        assert len(history) == 2, 'Wait for the resumed task to finish before sending the supplement'
+        latest = history[-1]
+        assert latest.stdin.received.wait(5)
+        latest.agent_reader.join(timeout=5)
+        Path(ui.STATE['agent_output']).write_text('Resumed task completed', encoding='utf-8')
+        latest.done = 0
+        ui.check_agent()
+        bpy.context.scene.blendrelay_codex_prompt = '保留我还没发出的草稿。'
+        ai_editor._poll_queued_followup(bpy.context)
+        assert len(history) == 3
+        sent = history[-1]
+        assert sent.stdin.received.wait(5)
+        assert QUEUED in sent.stdin.prompt and 'Saved Cube' in sent.stdin.prompt
+        assert 'queued-reference.png' in sent.stdin.prompt
+        assert bpy.context.scene.blendrelay_codex_prompt == '保留我还没发出的草稿。'
+        assert not ai_editor._queued_for(bpy.context.scene)
+        ai_editor._poll_queued_followup(bpy.context)
+        assert len(history) == 3
         assert bpy.ops.blendrelay.cancel_agent() == {'FINISHED'}
         assert not slot.path.exists()
         open_file(unrelated)
         open_file(project)
-        assert len(history) == 2
+        assert len(history) == 3
 
         # Genuine completion and provider failures are terminal, even when a
         # previous task in the same project was interrupted.
@@ -202,18 +246,24 @@ def main(phase, folder):
             assert len(history) == count
 
         start(f'{PROMPT} Save As fixture.')
+        bpy.context.scene.blendrelay_codex_prompt = QUEUED
+        assert ai_editor._queue_followup(bpy.context)
         renamed = folder / 'saved-under-new-name.blend'
         save(renamed)
+        followup, = ai_editor._queued_for(bpy.context.scene)
+        assert followup['file'] == str(renamed)
         moved = run_recovery.Journal(data / 'workspaces' / identity, str(renamed), identity)
         assert not slot.path.exists() and moved.path.is_file()
         count = len(history)
         open_file(unrelated)
         open_file(project)
-        assert len(history) == count
+        assert len(history) == count and not ai_editor._queued_for(bpy.context.scene)
         open_file(renamed)
         assert len(history) == count + 1
+        followup, = ai_editor._queued_for(bpy.context.scene)
+        assert followup['run'] == ui.STATE['active_agent_run_id']
         assert bpy.ops.blendrelay.cancel_agent() == {'FINISHED'} and not moved.path.exists()
-        print('PASS cross-process resume, strict file identity, same chat, suspension, manual stop, terminal exit and Save As', flush=True)
+        print('PASS cross-process resume, queue delivery, strict file identity, manual stop and Save As', flush=True)
 
 
 if __name__ == '__main__':

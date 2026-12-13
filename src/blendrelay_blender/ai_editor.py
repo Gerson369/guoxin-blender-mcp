@@ -1719,10 +1719,20 @@ def _rewrite_scope(context):
         objects = (obj for obj in layer.objects if obj.select_get(view_layer=layer))
     selected = tuple(sorted((obj.name, obj.type) for obj in objects))
     active = layer.objects.active
-    references = tuple((kind, name) for kind, name, _library in scene_references.snapshot(scene))
+    references = scene_references.snapshot(scene)
     return dict(only_selected=scene.blendrelay_only_selected,
                 active_object=active.name if active and (active.name, active.type) in selected else '',
                 selected_objects=selected, attached_scene_references=references)
+
+
+def _intent_activity():
+    """Use the same body and references as the visible conversation, including older turns."""
+    items = activity()
+    for index, item in enumerate(items):
+        if item['kind'] == 'user':
+            body, references = scene_references.message_parts(item)
+            items[index] = dict(item, text=body, scene_refs=references)
+    return items
 
 
 def _request_rewrite(context):
@@ -1747,16 +1757,17 @@ def _request_rewrite(context):
     follow_scene(scene)
     attachments = tuple(bridge_ui.reference_images(scene))
     chat_folder = Path(_chat['folder']) if _chat['folder'] else None
-    hints, image_paths = rewrite_context.build(draft, activity(), images=attachments,
-                                               trusted_image_root=chat_folder.parent if chat_folder else None)
     scope = _rewrite_scope(context)
+    hints, image_paths = rewrite_context.build(draft, _intent_activity(), images=attachments,
+                                               scene_refs=scope['attached_scene_references'],
+                                               trusted_image_root=chat_folder.parent if chat_folder else None)
     collections = [layer.name for layer in context.view_layer.layer_collection.children if layer.visible_get()]
     hints['scene'] = dict(name=scene.name, visible_collections=collections[:12],
                           only_selected=scope['only_selected'],
                           active_object=scope['active_object'],
                           selected_objects=[dict(name=name, type=kind) for name, kind in scope['selected_objects'][:16]],
                           attached_scene_references=[dict(kind=kind, name=name)
-                                                     for kind, name in scope['attached_scene_references'][:24]])
+                                                     for kind, name, _library in scope['attached_scene_references'][:24]])
     replies = queue.SimpleQueue()
     STATE['rewrite_job'] = dict(scene=scene, draft=draft, replies=replies, file=bpy.data.filepath,
                                 chat=(_chat['key'], _chat['id']), attachments=attachments, scope=scope)
@@ -1797,25 +1808,30 @@ def _poll_rewrite(scene):
 
 
 def _followup_scope(scene):
-    return scene, bpy.data.filepath, _chat['key']
+    context = bpy.context
+    selection = _selection_scope(context) if context.scene == scene else None
+    return scene, bpy.data.filepath, _chat['key'], _chat['id'], selection
 
 
-def schedule_followups(scene, reply):
+def schedule_followups(scene, reply, source_scope=None):
     """Request actions grounded in the user's goal and the completed Codex turn."""
     from . import bridge_ui, prompt_rewrite, rewrite_context
-    items = activity()
+    items = _intent_activity()
     request = next((item['text'] for item in reversed(items) if item['kind'] == 'user'), '')
     executable = setup_check.find_executable(scene.blendrelay_codex_path.strip() or bridge_ui.default_codex_path())
     if not request or not reply or not executable or not STATE['handler']:
         return
     hints = rewrite_context.build_followup(request, reply, items)
-    if bpy.context.scene == scene:
-        scope = _rewrite_scope(bpy.context)
-        hints['scene_scope'] = dict(name=scene.name, only_selected=scope['only_selected'],
-                                    active_object=scope['active_object'],
-                                    selection=[dict(name=name, type=kind) for name, kind in scope['selected_objects'][:16]])
+    scope = _followup_scope(scene)
+    if source_scope is not None:
+        limited = source_scope['only_selected']
+        selected = tuple(source_scope['selected'])
+        current = scope[-1]
+        if limited != (current is not None) or (limited and selected != tuple(name for name, _ in current)):
+            return  # The next click would use a different restriction or selection than the completed turn.
+        hints['scene_scope'] = dict(name=scene.name, only_selected=limited, selected_objects=selected[:16])
     replies = queue.SimpleQueue()
-    STATE['followup_job'] = (_followup_scope(scene), replies)
+    STATE['followup_job'] = (scope, replies)
 
     def work():
         try:
@@ -1842,9 +1858,13 @@ def _poll_followups(scene):
 
 
 def _visible_followups(scene):
+    from . import bridge_ui
     batch = STATE['followups']
     if batch and batch[0] == _followup_scope(scene) and not scene.blendrelay_codex_prompt.strip() and not _running():
-        return batch[1]
+        # An attachment by itself is also a new draft. Never send it with an older suggestion.
+        refs = getattr(scene, 'blendrelay_draft_scene_refs', None)
+        if not bridge_ui.reference_images(scene) and not (refs and next(scene_references.entries(scene), None)):
+            return batch[1]
     return ()
 
 
@@ -2323,6 +2343,38 @@ def _selection_scope(context):
                         for obj in (getattr(context, 'selected_objects', ()) or ())))
 
 
+def recovery_followups(run_id, *, exclude=None):
+    """The part of the queue that belongs to one active recoverable turn."""
+    return [{key: entry[key] for key in ('id', 'draft', 'attachments', 'scene_refs', 'selection')}
+            for entry in STATE['queued_followups'] if run_id and entry['run'] == run_id
+            and entry['id'] != exclude]
+
+
+def restore_recovery_followups(scene, run_id, entries):
+    """Rebind saved follow-ups only after the exact project and turn resumed."""
+    if not entries:
+        return
+    restored = []
+    for entry in entries:
+        pending = own_followup(scene, entry, run=run_id)
+        pending['id'] = entry['id']
+        pending['attachments'] = tuple(entry['attachments'])
+        pending['scene_refs'] = tuple(tuple(ref) for ref in entry['scene_refs'])
+        if entry['selection'] is not None:
+            pending['selection'] = tuple(tuple(item) for item in entry['selection'])
+        restored.append(pending)
+    ids = {entry['id'] for entry in restored}
+    queue = STATE['queued_followups']
+    queue[:] = [entry for entry in queue if entry['id'] not in ids] + restored
+    tag_redraw()
+
+
+def move_queued_followups(run_id, filepath):
+    for entry in STATE['queued_followups']:
+        if run_id and entry['run'] == run_id:
+            entry['file'] = filepath
+
+
 def _queue_followup(context):
     from . import bridge_ui
     scene = context.scene
@@ -2336,6 +2388,9 @@ def _queue_followup(context):
     pending = own_followup(scene, submission, run_id)
     pending['selection'] = _selection_scope(context)
     STATE['queued_followups'].append(pending)
+    if not bridge_ui.save_recovery_followups(run_id):
+        STATE['queued_followups'].remove(pending)
+        return False
     clear_submitted_draft(scene)
     return True
 
@@ -2401,6 +2456,8 @@ def _return_queued_followup(context, entry_id):
         STATE['native'].sync(scene)
     draft = draft_submission(scene)
     # Returning an item also cancels its automatic send. A newer draft stays intact.
+    if not bridge_ui.save_recovery_followups(pending['run'], exclude=pending['id']):
+        return False
     pending.update(status='held', run=None)
     if draft['draft'].strip() or draft['attachments'] or draft['scene_refs']:
         _flash(tr('Finish the current draft before returning this supplement.'))

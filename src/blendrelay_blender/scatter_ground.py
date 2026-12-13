@@ -17,6 +17,7 @@ from . import game_assets
 _BATCH_NAME = re.compile(r'^(?:散植批次|scatter batch)\s*([0-5])(?:\.\d{3,})?$', re.I)
 _TERRAIN_NAME = re.compile(r'^(?:地形|山体地形|Terrain\b|Landscape\b)', re.I)
 _WATER_NAME = re.compile(r'水面|水路|主河|支溪|溪水|\b(?:river|lake|water|pond)\b', re.I)
+_WATER_DECORATION = re.compile(r'水面细流|水纹|水花|浪花|白沫|\b(?:foam|ripples?)\b', re.I)
 _BACKUP_NAME = re.compile(r'备份|修整前|\b(?:backup|archive)\b', re.I)
 _Z = Vector((0, 0, 1))
 _CROWN_LEVELS = ((.23, .73), (.41, .86), (.58, 1.0))
@@ -215,20 +216,25 @@ def _crown_matches(family, stems, units):
     return groups, ambiguous
 
 
-def _surfaces(context, explicit_ground, exclusions):
+def is_water_surface(obj):
+    return bool(_WATER_NAME.search(obj.name) and not _WATER_DECORATION.search(obj.name))
+
+
+def _surface_targets(context, explicit_ground, exclusions):
     layer = context.view_layer
-    choices = layer.objects if explicit_ground is None else set(layer.objects) | set(explicit_ground)
     depsgraph = context.evaluated_depsgraph_get()
     soil, water = [], []
-    for obj in choices:
+    for obj in layer.objects:
         if (obj.type != 'MESH' or obj in exclusions or _BACKUP_NAME.search(obj.name)
-                or game_assets.is_generated_helper(obj) or not obj.visible_get(view_layer=layer)):
+                or _WATER_DECORATION.search(obj.name) or game_assets.is_generated_helper(obj)):
             continue
-        if _WATER_NAME.search(obj.name):
+        if is_water_surface(obj):
             surfaces = water
         elif (_TERRAIN_NAME.search(obj.name) if explicit_ground is None else obj in explicit_ground):
             surfaces = soil
         else:
+            continue
+        if not obj.visible_get(view_layer=layer):
             continue
         evaluated = obj.evaluated_get(depsgraph)
         if not evaluated.data.polygons:
@@ -239,12 +245,21 @@ def _surfaces(context, explicit_ground, exclusions):
         inverse = matrix.inverted()
         local_down = inverse.to_3x3() @ -_Z
         corners = tuple(matrix @ Vector(corner) for corner in evaluated.bound_box)
-        low = tuple(min(corner[axis] for corner in corners) for axis in range(2))
-        high = tuple(max(corner[axis] for corner in corners) for axis in range(2))
+        low = tuple(min(corner[axis] for corner in corners) for axis in range(3))
+        high = tuple(max(corner[axis] for corner in corners) for axis in range(3))
         surfaces.append((evaluated, matrix, inverse, local_down, low, high))
+    return soil, water
+
+
+def _surfaces(context, explicit_ground, exclusions):
+    soil, water = _surface_targets(context, explicit_ground, exclusions)
     if not soil:
         raise ValueError('Choose a visible terrain mesh for scatter grounding.')
     return soil, water
+
+
+def water_surfaces(context, exclusions):
+    return _surface_targets(context, (), exclusions)[1]
 
 
 def _hits(surfaces, point, units, *, depth_m=_MAX_SHIFT_M, rise_m=_MAX_SHIFT_M, layers=False):
@@ -289,10 +304,20 @@ def _terrain_height(soil, water, base, units, *, depth_m=_MAX_SHIFT_M, rise_m=_M
         return None, 'ambiguous_ground'
     if any(height + .035 / units < ceiling < base.z for ceiling in undersides):
         return None, 'overhang'
-    if any(z > height + .02 / units for z, _ in _hits(water, base, units, depth_m=depth_m,
-                                                      rise_m=max(_MAX_SHIFT_M, rise_m))):
+    if submerged(water, Vector((base.x, base.y, height)), units):
         return None, 'submerged'
     return height, 'steep' if normal_z < .32 else ''
+
+
+def submerged(water, point, units):
+    """Check water all the way above a proposed contact, independent of soil search depth."""
+    for surface in water:
+        *_, high = surface
+        rise = (high[2] - point.z) * units
+        if rise > .02 and any((height - point.z) * units > .02 for height, _ in _hits(
+                (surface,), point, units, depth_m=0, rise_m=rise + .001)):
+            return True
+    return False
 
 
 def _root_height(soil, water, point, units, depth_m, rise_m):

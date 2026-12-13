@@ -510,6 +510,17 @@ def _apply_detour(context, review):
     changed = 'The road or ground changed. Recheck and preview the detour again.'
     if road is None or road.name != review.road:
         raise ValueError(changed)
+    original = route_probe.analyze(context, review.points, **review.limits)
+    target = detour.issue
+    # A clear bypass alone is not enough. The obstruction must still be
+    # present where the preview was requested, within one sample interval.
+    if not any(issue.kind == target.kind and issue.obstacle == target.obstacle
+               and abs(issue.start_m - target.start_m) <= .28 and abs(issue.end_m - target.end_m) <= .28
+               for issue in original.issues):
+        review.result, review.page, review.focus = original, 0, -1
+        review.detour, review.strip, review.detour_note = None, None, ''
+        _redraw(context)
+        raise ValueError('The route issue changed. Recheck the route.')
     limits = dict(review.limits, width_m=detour.width_m)
     if route_probe.analyze(context, detour.bypass, **limits).issues:
         raise ValueError(changed)
@@ -680,7 +691,7 @@ class BR_OT_RouteReportAction(bpy.types.Operator):
                     view.view_perspective = 'PERSP'
             review.focus, review.visible = self.issue, True
             if (review.detour and issues[self.issue].obstacle
-                    and issues[self.issue].obstacle != review.detour.obstacle):
+                    and issues[self.issue] != review.detour.issue):
                 review.detour, review.strip = None, None
         _redraw(context)
         return {'FINISHED'}

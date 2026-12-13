@@ -19,6 +19,7 @@ _AGENTS = {'ANTIGRAVITY', 'CODEX', 'CLAUDE', 'OPENCODE'}
 _REF_TYPES = {'OBJECT', 'COLLECTION', 'SCENE_COLLECTION'}
 _FIELDS = {'turn_id', 'prompt', 'agent', 'model', 'chat_id', 'session_id', 'checkpoint',
            'task_mode', 'context', 'images', 'object_refs', 'verification_pass'}
+_OPTIONAL_FIELDS = {'message', 'followups'}
 
 
 def _id(value):
@@ -40,8 +41,20 @@ def _valid_message(value):
             and _texts(value['images']) and _refs(value['scene_refs']))
 
 
+def _valid_followup(value):
+    if (not isinstance(value, dict)
+            or value.keys() != {'id', 'draft', 'attachments', 'scene_refs', 'selection'}):
+        return False
+    selection = value['selection']
+    return (_id(value['id']) and isinstance(value['draft'], str) and bool(value['draft'].strip())
+            and _texts(value['attachments']) and _refs(value['scene_refs'])
+            and (selection is None or (isinstance(selection, (tuple, list)) and
+                 all(_texts(item) and len(item) == 2 and item[0] for item in selection))))
+
+
 def _valid(record):
-    return (isinstance(record, dict) and _FIELDS <= record.keys() <= _FIELDS | {'message'}
+    followups = record.get('followups', ()) if isinstance(record, dict) else ()
+    return (isinstance(record, dict) and _FIELDS <= record.keys() <= _FIELDS | _OPTIONAL_FIELDS
             and _id(record['turn_id']) and _id(record['chat_id'])
             and isinstance(record['prompt'], str) and bool(record['prompt'].strip())
             and isinstance(record['agent'], str) and record['agent'] in _AGENTS
@@ -53,6 +66,8 @@ def _valid(record):
             and _texts(record['images'])
             and _refs(record['object_refs'])
             and ('message' not in record or _valid_message(record['message']))
+            and isinstance(followups, (tuple, list)) and all(_valid_followup(item) for item in followups)
+            and len({item['id'] for item in followups}) == len(followups)
             and isinstance(record['verification_pass'], bool))
 
 
@@ -162,7 +177,7 @@ class Journal:
 
     def begin(self, *, prompt, agent, model, chat_id, session_id='', checkpoint='',
               task_mode='AUTO', context=None, images=(), object_refs=(), verification_pass=False,
-              turn_id=None, message=None):
+              turn_id=None, message=None, followups=()):
         """Start an explicitly requested turn and own its slot until it stops."""
         record = dict(turn_id=uuid.uuid4().hex if turn_id is None else turn_id, prompt=prompt,
                       agent=agent, model=model, chat_id=chat_id, session_id=session_id,
@@ -171,6 +186,8 @@ class Journal:
                       object_refs=object_refs, verification_pass=verification_pass)
         if message is not None:
             record['message'] = message
+        if followups:
+            record['followups'] = followups
         return self._begin(record, replace=True)
 
     def claim(self):
@@ -211,7 +228,7 @@ class Lease:
         with self._mutex:
             if self._file.closed:
                 return False
-            if not fields.keys() <= (_FIELDS - {'turn_id'}):
+            if not fields.keys() <= ((_FIELDS - {'turn_id'}) | {'followups'}):
                 raise ValueError('Invalid or immutable BlendRelay recovery field')
             self._record = self.journal._store({**self._record, **fields})
             return True

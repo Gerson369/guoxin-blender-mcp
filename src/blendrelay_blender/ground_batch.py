@@ -145,6 +145,7 @@ def _scene_exclusion(obj):
 def ground_surface_available(context, obj):
     return bool(obj.type == 'MESH' and obj.data.polygons and not assets.is_generated_helper(obj)
             and not scatter_ground.is_scatter_batch(obj) and not scatter_ground._WATER_NAME.search(obj.name)
+            and not scatter_ground._WATER_DECORATION.search(obj.name)
             and (context is None or context.scene is None or context.scene.objects.get(obj.name) == obj))
 
 
@@ -190,7 +191,8 @@ def build_batch(context, targets, *, protect_connections=False, ground=None):
             if str(error) == 'The selected asset is already supported.':
                 already += 1
             else:
-                skipped.append((obj.name, str(error)))
+                reason = 'submerged' if str(error) == 'Under water' else str(error)
+                skipped.append((obj.name, reason))
     return Batch(tuple(plans), already, tuple(skipped), tuple(parts), tuple(forests))
 
 
@@ -271,7 +273,7 @@ def batch_segments(batch):
 
 def review_items(batch):
     for name, reason in batch.skipped:
-        yield ground_review.Issue(name, reason, preserved=reason in _KEEP)
+        yield ground_review.Issue(name, SCATTER_REASONS.get(reason, reason), preserved=reason in _KEEP)
     for plans, title in ((batch.parts, '{name} · Part {number}'), (batch.forests, '{name} · Tree {number}')):
         for plan in plans:
             name = plan.source.name

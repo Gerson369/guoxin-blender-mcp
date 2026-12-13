@@ -10,6 +10,7 @@ import stat
 _RECENT_ITEMS = 120
 _MAX_TURNS = 2
 _MESSAGE_LIMIT = 750
+_MAX_REFERENCES = 24
 _MAX_IMAGES = 3
 _IMAGE_CANDIDATES = 16
 _MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -24,8 +25,12 @@ _PAST_IMAGE = re.compile(
     re.IGNORECASE,
 )
 _FOLLOW_UP = re.compile(
-    r'继续|刚才|上一(?:步|轮|次|条|版)|前面|上面'
+    r'继续|刚才|上一(?:步|轮|次|条|版)|前面|上面|按(?:刚才|这个|那个)|照(?:之前|这个|那个)'
     r'|\b(?:continue|as before|as above|earlier|previous|same as)\b',
+    re.IGNORECASE,
+)
+_SHORT_CONFIRMATION = re.compile(
+    r'\s*(?:可以|好|好的|行|对|是的|做吧|就这样|同意|go ahead|sounds good|okay|ok)[。！!\s]*',
     re.IGNORECASE,
 )
 _DEICTIC = re.compile(r'这里|那里|这块|那块|这边|那边|(?:这|那)(?:一带|棵|栋|座|片|处|段)')
@@ -38,7 +43,8 @@ _WORDS = re.compile(r'[a-z][a-z0-9_-]{3,}|[\u3400-\u9fff]+')
 _GENERIC = re.compile(
     r'\b(?:blender|scene|model|object|layout|adjust|change|create|improve|make|want|'
     r'looks?|better|with|from|only|keep|should|would|these|those|this|that|what|which|previous)\b'
-    r'|场景|模型|物体|对象|项目|调整|布局|修改|上一版|这些|整体|更加|合理|改善|创建|生成|保持|这个|当前|帮助|帮我|位置|效果|优化|细节',
+    r'|场景|模型|物体|对象|项目|调整|布局|修改|上一版|这些|整体|更加|合理|改善|创建|生成|保持|这个|当前|帮助|帮我|位置|效果|优化|细节'
+    r'|参考|截图|图片|图像|上图|看一下|先不要|只分析|继续|刚才|这里|那里|检查|核对|查看|重点',
 )
 
 
@@ -78,15 +84,40 @@ def _message(item):
     text = item.get('text')
     if not isinstance(text, str):
         return ''
-    text = text.strip()
-    return text if len(text) <= _MESSAGE_LIMIT else text[:_MESSAGE_LIMIT].rstrip() + '…'
+    return excerpt(text.strip(), _MESSAGE_LIMIT)
 
 
-def _history(draft, turns, *, has_attachments=False, related_text=''):
-    terms = _terms(draft) | _terms(related_text)
+def excerpt(text, limit):
+    if len(text) <= limit:
+        return text
+    head = (limit - 3) // 2
+    return text[:head].rstrip() + '\n…\n' + text[-(limit - 3 - head):].lstrip()
+
+
+def _references(item):
+    references = item.get('scene_refs')
+    if not isinstance(references, (list, tuple)):
+        return []
+    return [{'kind': ref[0], 'name': ref[1]} for ref in references[:_MAX_REFERENCES]
+            if isinstance(ref, (list, tuple)) and len(ref) == 3
+            and ref[0] in ('OBJECT', 'COLLECTION', 'SCENE_COLLECTION') and isinstance(ref[1], str) and ref[1]]
+
+
+def _reference_keys(references):
+    return {(ref['kind'], ref['name']) for ref in references}
+
+
+def _reference_terms(references):
+    return _terms(' '.join(ref['name'] for ref in references))
+
+
+def _related_turns(draft, turns, *, references=(), has_attachments=False, related_text=''):
+    keys = _reference_keys(references)
+    request_terms = _terms(draft)
+    terms = request_terms | _terms(related_text) | _reference_terms(references)
+    confirmation = not has_attachments and not keys and _SHORT_CONFIRMATION.fullmatch(draft)
     follow_up = bool(_FOLLOW_UP.search(draft) or _PAST_IMAGE.search(draft)
-                     or (not has_attachments and _DEICTIC.search(draft)))
-    selected = []
+                     or (not has_attachments and not keys and _DEICTIC.search(draft)))
     for turn in turns:
         request = _message(turn[0])
         if not request:
@@ -97,13 +128,27 @@ def _history(draft, turns, *, has_attachments=False, related_text=''):
             replies = [_message(item) for item in turn if item.get('kind') == 'text'
                        and isinstance(item.get('text'), str) and not _OPERATIONAL.search(item['text'])]
             replies = [reply for reply in replies if reply][-2:]
-        relevant = bool(terms & _terms(request + ' ' + ' '.join(replies)))
-        if relevant or (follow_up and turn is turns[-1]):
-            selected.append([
-                {'role': 'user', 'text': request},
-                *({'role': 'assistant', 'text': reply} for reply in replies),
-            ])
-    return [message for turn in selected[-_MAX_TURNS:] for message in turn]
+        turn_refs = _references(turn[0])
+        same_reference = bool(keys & _reference_keys(turn_refs))
+        turn_terms = _reference_terms(turn_refs)
+        if keys and turn_refs and not same_reference and not request_terms & turn_terms:
+            continue
+        # A short confirmation belongs to the nearest turn. A named attachment can
+        # also point back to an older turn even if both requests say only “this”.
+        overlap = terms & (_terms(request + ' ' + ' '.join(replies)) | turn_terms)
+        score = (3 if same_reference or (confirmation and turn is turns[-1])
+                 else 2 if overlap else int(follow_up and turn is turns[-1] and not keys))
+        if score:
+            message = {'role': 'user', 'text': request}
+            if turn_refs:
+                message['scene_references'] = turn_refs
+            yield score, turn, [message, *({'role': 'assistant', 'text': reply} for reply in replies)]
+
+
+def _history(related):
+    # Keep exact matches first when choosing, and then present the chosen turns in chat order.
+    ranked = sorted(enumerate(related), key=lambda match: (match[1][0], match[0]))[-_MAX_TURNS:]
+    return [message for _, (_, _, messages) in sorted(ranked) for message in messages]
 
 
 def _image_format(suffix, header):
@@ -149,15 +194,16 @@ def _historical_images(turns, root):
     except (OSError, TypeError, ValueError, RuntimeError):
         return {}
     folders = tuple(workspace / folder for folder in _CAPTURE_FOLDERS)
-    for turn in reversed(turns):
+    for turn in turns:
         for item in reversed(turn):
-            if item.get('kind') == 'images' and isinstance(item.get('paths'), (list, tuple)):
-                if found := _image_paths(item['paths'], folders):
+            field = {'images': 'paths', 'user': 'images'}.get(item.get('kind'))
+            if field and isinstance(item.get(field), (list, tuple)):
+                if found := _image_paths(item[field], folders):
                     return found
     return {}
 
 
-def build(draft, activity, *, images=(), trusted_image_root=None):
+def build(draft, activity, *, images=(), scene_refs=(), trusted_image_root=None):
     """Return contextual data and the image paths explicitly authorized for this draft.
 
     Past conversation and screenshots are observations. A completed answer supplies context
@@ -166,11 +212,19 @@ def build(draft, activity, *, images=(), trusted_image_root=None):
     """
     turns = _turns(activity)
     context = {}
-    if messages := _history(draft, turns, has_attachments=bool(images)):
-        context['recent_context'] = messages
     references = _image_paths(images)
+    related = list(_related_turns(draft, turns, references=_references({'scene_refs': scene_refs}),
+                                  has_attachments=bool(references)))
+    if messages := _history(related):
+        context['recent_context'] = messages
     if not images and trusted_image_root is not None and _PAST_IMAGE.search(draft):
-        references = _historical_images(turns, trusted_image_root)
+        ranked = sorted(reversed(related), key=lambda match: match[0], reverse=True)
+        candidates = [turn for score, turn, _ in ranked if score >= 2]
+        # Earlier views may show a different area. Fall back to preceding captures
+        # only when the request does not supply a separate topic or a named attachment.
+        if not candidates and not scene_refs and not _terms(_PAST_IMAGE.sub('', draft)):
+            candidates = reversed(turns)
+        references = _historical_images(candidates, trusted_image_root)
     if references:
         context['image_references'] = list(references.values())
     return context, tuple(str(path) for path in references)
@@ -183,10 +237,16 @@ def build_followup(request, reply, activity):
     if latest is None:
         return {}
     context = {}
-    messages = _history(request, _turns(activity[:latest]), related_text=reply,
-                        has_attachments=bool(activity[latest].get('images')))
+    user_message = activity[latest]
+    references = _references(user_message)
+    messages = _history(_related_turns(request, _turns(activity[:latest]), related_text=reply,
+                                      references=references, has_attachments=bool(user_message.get('images'))))
     if messages:
         context['recent_context'] = messages
+    if references:
+        context['latest_scene_references'] = references
+    if user_message.get('images'):
+        context['latest_turn_had_reference_images'] = True
     observations = []
     for item in reversed(activity[latest + 1:]):
         if item.get('kind') == 'tool':

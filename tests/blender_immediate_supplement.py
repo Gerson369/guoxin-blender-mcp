@@ -149,10 +149,13 @@ def verify(folder):
         patch.object(ai_editor, 'transfer_queued_followup', wraps=ai_editor.transfer_queued_followup) as transfer,
     ):
         context = bpy.context
+        scene.render.image_settings.quality = 67
         select_draft(REQUEST, original_image, 'Original Bridge')
         ui.start_agent(context)
         ui.detach_sent_references(scene)
         assert REQUEST in processes[0].await_prompt()
+        initial_copy = processes[0].args[processes[0].args.index('--image') + 1]
+        assert scene.render.image_settings.quality == 67
         assert 'resume' not in processes[0].args
         old_run = ui.STATE['active_agent_run_id']
         chat_id = ai_editor.reserve_turn_chat()
@@ -195,7 +198,8 @@ def verify(folder):
         vision_copy, earlier_attachment = replacement.args[first:first + 2]
         assert Path(vision_copy).is_file() and earlier_attachment == str(original_image)
         assert f'{supplement_image.name}, {original_image.name}' in prompt
-        assert Path(vision_copy).name == 'reference_vision.jpg'
+        assert Path(vision_copy).name.endswith('-reference-vision.jpg') and vision_copy != initial_copy
+        assert scene.render.image_settings.quality == 67
         assert str(new_image) not in replacement.args
         assert all(text in prompt for text in (REQUEST, SUPPLEMENT, 'Original Bridge', 'Supplement Road'))
         assert NEW_DRAFT not in prompt and 'New Draft Field' not in prompt
@@ -208,6 +212,7 @@ def verify(folder):
         assert journal['message']['text'] == SUPPLEMENT
         assert journal['message']['scene_refs'] == [['OBJECT', 'Supplement Road', '']]
         assert len(journal['object_refs']) == 2
+        assert [entry['draft'] for entry in journal['followups']] == [QUEUED]
         saved = chat_store.load(ai_editor._chat['folder'], chat_id)
         saved_messages = [item for item in saved['items'] if item['kind'] == 'user']
         assert [item['text'] for item in saved_messages] == [REQUEST, SUPPLEMENT]

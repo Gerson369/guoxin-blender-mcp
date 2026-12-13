@@ -119,6 +119,23 @@ class FollowupActions(unittest.TestCase):
         self.assertEqual(self.scene.blendrelay_codex_prompt, '')
         self.start.assert_not_called()
 
+    def test_stale_suggestion_keeps_newly_attached_image(self):
+        rect = self.draw(room=360)['followup:0']
+        with patch.object(bridge_ui, 'reference_images', return_value=['new-reference.png']):
+            self.click(rect)
+        self.assertEqual(self.scene.blendrelay_codex_prompt, '')
+        self.start.assert_not_called()
+        self.detach.assert_not_called()
+
+    def test_followup_click_rechecks_selected_only_scope(self):
+        with patch.object(chat, '_selection_scope', return_value=(('Old Road', ''),)):
+            chat.STATE['followups'] = chat._followup_scope(self.scene), self.choices
+            rect = self.draw(room=360)['followup:0']
+        with patch.object(chat, '_selection_scope', return_value=(('Another Road', ''),)):
+            self.click(rect)
+        self.assertEqual(self.scene.blendrelay_codex_prompt, '')
+        self.start.assert_not_called()
+
     def test_native_draft_sync_precedes_suggestion_dispatch(self):
         rect = self.draw(room=360)['followup:0']
         typed = '窗口里刚刚输入的内容。'

@@ -655,6 +655,7 @@ def draw_actions(layout, context, *, in_panel=False):
 
     placement = layout.box()
     placement.label(text=tr('Placement and Replacement'))
+    placement.operator('blendrelay.clear_asset_footprint', icon='BRUSH_DATA')
     placement.operator('blendrelay.space_asset_evenly', icon='MOD_ARRAY')
     placement.operator('blendrelay.replace_game_props', icon='FILE_REFRESH')
     placement.operator('blendrelay.batch_rename_assets', icon='SORTALPHA')

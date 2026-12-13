@@ -101,6 +101,23 @@ def verify():
     assert all(abs(min(v.co.z for v in two_props.data.vertices[index:index + 8])) < .001 for index in (0, 8))
     assert min((rigid.matrix_world @ v.co).z for v in rigid.data.vertices) == 4
     print('PASS explicit deep grounding, rigid and loose meshes, chosen surface and water guard')
+
+    box_mesh('Terrain shoreline', [(0, 30, -.4, 8, 3, .4), (10, 30, 1, 2, 3, .6)])
+    box_mesh('Water Lake', [(0, 30, .5, 2, 3, .015), (3, 30, 5, 2, 3, .015),
+                            (10, 30, .5, 2, 3, .015)])
+    waterside = box_mesh('Waterside crate', [(.5, 31, .8, 1, 1, .5)])
+    flooded = box_mesh('Flooded crate', [(.5, 31, .0, 1, 1, .5)])
+    elevated = box_mesh('Crate above dry ledge', [(10.5, 31, 2, 1, 1, .5)])
+    loose = box_mesh('Separated boxes', [(3.5, 31, .55, 1, 1, .5), (6, 31, .45, 1, 1, .5)])
+    before = coords(waterside), coords(flooded), coords(loose)
+    shoreline = ground_batch.build_batch(context, (waterside, flooded, elevated, loose))
+    assert shoreline.to_apply == 2, shoreline.reasons
+    assert shoreline.already == 0 and shoreline.reasons['submerged'] == 3, shoreline.reasons
+    assert ground_batch.apply_batch(context, shoreline) == 2
+    assert coords(waterside) == before[0] and coords(flooded) == before[1]
+    assert coords(loose)[:8] == before[2][:8] and abs(min(v.co.z for v in loose.data.vertices[8:])) < .001
+    assert abs(min((elevated.matrix_world @ v.co).z for v in elevated.data.vertices) - 1.6) < .001
+    print('PASS automatic shore check keeps wet crates still and moves only dry parts')
     print('PASS 10 loose pieces, linked mesh isolation, attached stack, partial footing, protected context')
 
 

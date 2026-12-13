@@ -826,6 +826,25 @@ def remember_recovery_session(run_id, identifier):
                 print(f'[BlendRelay] Could not save the task session: {error}', flush=True)
 
 
+def save_recovery_followups(run_id, *, exclude=None):
+    """Save a queue change before clearing or returning the user's draft."""
+    with _recovery_lock:
+        payload = STATE.get('recovery_payload')
+        if not run_id or run_id != STATE.get('active_agent_run_id') or payload is None:
+            return True
+        followups = ai_editor.recovery_followups(run_id, exclude=exclude)
+        try:
+            lease = STATE.get('recovery_lease')
+            if lease and not lease.update(followups=followups):
+                raise RuntimeError('Recovery journal has closed')
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f'[BlendRelay] Could not save queued supplements: {error}', flush=True)
+            ai_editor._flash(tr('The supplement could not be saved. Try again.'))
+            return False
+        payload['followups'] = followups
+        return True
+
+
 def finish_recovery(*, pause=False, process=None):
     with _recovery_lock:
         STATE.pop('recovery_payload', None)
@@ -1254,10 +1273,11 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
 
     vision_image_path = ref_image_path
     if has_ref_image:
+        b_img = None
         try:
             need_opt = (ref_image_path.suffix.lower() not in ('.jpg', '.jpeg')) or (ref_image_path.stat().st_size > 1500000)
             if need_opt:
-                out_jpg = scene_root / 'reference_vision.jpg'
+                out_jpg = final_path.parent / f'{run_id}-reference-vision.jpg'
                 b_img = bpy.data.images.load(str(ref_image_path), check_existing=False)
                 w, h = b_img.size
                 if max(w, h) > 1920:
@@ -1265,13 +1285,14 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
                     b_img.scale(max(1, round(w * scale_factor)), max(1, round(h * scale_factor)))
                 b_img.file_format = 'JPEG'
                 b_img.filepath_raw = str(out_jpg)
-                context.scene.render.image_settings.quality = 85
                 b_img.save()
-                bpy.data.images.remove(b_img)
                 if out_jpg.is_file():
                     vision_image_path = out_jpg
         except Exception:
             vision_image_path = ref_image_path
+        finally:
+            if b_img is not None:
+                bpy.data.images.remove(b_img)
 
     ref_hint = ''
     if has_ref_image:
@@ -1461,6 +1482,8 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
                            chat_id=ai_editor.reserve_turn_chat(), checkpoint=before['version_id'],
                            task_mode=task_mode, context=recovery_context, images=source_references,
                            object_refs=attached_scene_refs, turn_id=uuid.uuid4().hex)
+            if submission and submission.get('run'):
+                payload['followups'] = ai_editor.recovery_followups(submission['run'], exclude=submission.get('id'))
             if continuation:
                 payload['message'] = dict(text=prompt, images=submission['attachments'], scene_refs=display_refs)
             try:
@@ -1510,6 +1533,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         STATE['turn_references'] = list(source_references)
     if recovered:
         ai_editor.reopen_recoverable_turn(recovered)
+        ai_editor.restore_recovery_followups(context.scene, run_id, recovered.get('followups', ()))
         feed(tr('Automatically resumed · checking the reopened scene'), 'status')
     elif verification_pass:
         feed('Checking the result and fixing anything that looks off', 'status')
@@ -1634,6 +1658,7 @@ def check_agent():
             return
         except Exception as verify_error:
             failure=f'Automatic visual verification could not start: {verify_error}'
+    intent_scope = (STATE.get('recovery_payload') or {}).get('context')
     finish_recovery()
     queued_next = ai_editor.finish_queued_followup(run_id, failure is None and own_scene)
     if failure is None:
@@ -1655,7 +1680,7 @@ def check_agent():
                  'was last saved are gone. No check or checkpoint was made.', 'status')
         tell('', 'end')
         if own_scene and not reopened and not queued_next and STATE.get('agent_backend') == 'CODEX':
-            ai_editor.schedule_followups(bpy.context.scene, message)
+            ai_editor.schedule_followups(bpy.context.scene, message, intent_scope)
         print(f"\n[BlendRelay] {agent_name} task finished successfully (code 0).", flush=True)
         if recovered:
             print(f"[BlendRelay] The agent recovered from {recovered} failed Blender "
@@ -2026,7 +2051,7 @@ def stop_agent_run(status, note='', *, pause=False, preserve_followups=False, re
         STATE['stopping_run'] = (STATE['active_agent_run_id'], proc, deadline)
     will_resume = pause and STATE.get('recovery_lease') is not None
     finish_recovery(pause=will_resume, process=proc)
-    if not preserve_followups:
+    if not (preserve_followups or will_resume):
         ai_editor.finish_queued_followup(STATE.get('active_agent_run_id'), False)
     STATE['agent_process'] = None
     STATE['codex_process'] = None
@@ -2184,6 +2209,7 @@ def follow_saved_file(_unused=None):
     process = STATE.get('agent_process') or STATE.get('codex_process')
     if process and process.poll() is None and not same_file(STATE.get('agent_file'), bpy.data.filepath):
         STATE['agent_file'] = bpy.data.filepath
+        ai_editor.move_queued_followups(STATE.get('active_agent_run_id'), bpy.data.filepath)
         try:
             journal = recovery_journal(bpy.context)
             with _recovery_lock:
