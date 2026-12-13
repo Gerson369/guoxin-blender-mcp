@@ -445,7 +445,7 @@ MESSAGES.update({
     "Stop": "停止",
 })
 
-MESSAGES["Chat Options"] = "对话选项"
+MESSAGES["Viewport Input"] = "视口输入栏"
 
 
 MESSAGES.update({

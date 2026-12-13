@@ -2317,7 +2317,7 @@ class BR_PT_Main(bpy.types.Panel):
         header_row.label(text='BlendRelay', icon='AUTO')
         header_row.operator(
             'blendrelay.toggle_viewport_hud',
-            text=tr('HUD'),
+            text=tr('Viewport Input'),
             icon='WINDOW',
             depress=getattr(scene, 'blendrelay_show_viewport_hud', False),
         )
@@ -2559,18 +2559,8 @@ class BR_PT_Main(bpy.types.Panel):
 
             hud_box = layout.box()
             hud_header = hud_box.row(align=True)
-            hud_header.label(text=tr('Viewport HUD'), icon='WINDOW')
+            hud_header.label(text=tr('Viewport Input'), icon='WINDOW')
             hud_header.prop(scene, 'blendrelay_show_viewport_hud', text=tr('Show'), toggle=True)
-            hud_header.operator('blendrelay.reset_hud_transform', text='', icon='LOOP_BACK')
-            col_hud = hud_box.column()
-            col_hud.use_property_split = True
-            col_hud.use_property_decorate = False
-            col_hud.prop(scene, 'blendrelay_hud_adaptive', text=tr('Adaptive Size'))
-            width_row = col_hud.row()
-            width_row.enabled = not scene.blendrelay_hud_adaptive
-            width_row.prop(scene, 'blendrelay_hud_width', text=tr('Manual Width (px)'))
-            col_hud.prop(scene, 'blendrelay_hud_height', text=tr('Height (px)'))
-            col_hud.prop(scene, 'blendrelay_hud_scale', text=tr('Scale'), slider=True)
 
             runtime_box = layout.box()
             runtime_header = runtime_box.row(align=True)
@@ -2614,7 +2604,6 @@ CLASSES = (
     BR_OT_ClearReferenceImage,
     BR_OT_RemoveReferenceImage,
     *( [BR_FH_ImageDrop] if BR_FH_ImageDrop else [] ),
-    viewport_hud.BR_OT_NativePromptInput,
     viewport_hud.AF_OT_ViewportHUDModal,
     BR_PT_Main,
 )

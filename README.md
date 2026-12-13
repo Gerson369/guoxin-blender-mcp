@@ -15,7 +15,8 @@ BlendRelay MCP brings AI 3D modeling and text-to-Blender workflows into Blender 
 ## Chat layout in this fork
 
 - In the BlendRelay workspace, drag the six-dot handle beside the chat title toward any edge. Release when the edge lights up to dock the chat there.
-- The bottom bar uses Blender’s native text input. Attach references with **+**, choose the agent or model in the options menu, and click **Send** when the draft is ready.
+- The chat composer keeps attachments, agent, model, and workflow on the first row. The second row is Blender’s native text input and **Send**.
+- In an ordinary 3D viewport, turn on **Viewport Input** in the BlendRelay sidebar to type directly in the bottom bar.
 - The interface follows Blender’s language preference, including Simplified Chinese.
 
 ## What you can do

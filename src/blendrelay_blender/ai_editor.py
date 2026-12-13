@@ -1344,18 +1344,44 @@ def _chip(bounds, key, x, y, label, s, max_width):
     return width
 
 
+def _draw_composer_options(bounds, scene, width, scale, agent):
+    """The options band sits directly above the native prompt, outside the transcript."""
+    height = 32 * scale
+    _box(0, 0, width, height, 0, SURFACE)
+    x, y = 8 * scale, 3 * scale
+    button = (x, y, 26 * scale, 26 * scale)
+    hover = _click(bounds, 'attach', button)
+    _box(*button, 8 * scale, SURFACE_HI if hover else SURFACE, BORDER)
+    hud._draw_text_centered('+', *button, size=15 * scale, color=TEXT)
+    x += 32 * scale
+    model_path, model = _model_chip(scene, scene.blendrelay_agent_backend)
+    STATE['payload']['agent'] = 'scene.blendrelay_agent_backend'
+    STATE['payload']['model'] = model_path
+    STATE['payload']['workflow'] = 'scene.blendrelay_task_mode'
+    workflow = _enum_name(scene, 'blendrelay_task_mode', scene.blendrelay_task_mode)
+    choices = [('agent', agent)]
+    if model_path:
+        choices.append(('model', model))
+    choices.append(('workflow', workflow))
+    for index, (key, label) in enumerate(choices):
+        available = (width - x - 8 * scale) / (len(choices) - index)
+        used = _chip(bounds, key, x, y, label, scale, available)
+        x += used + (6 * scale if used else 0)
+    return height
+
+
 def _draw_chat_attachments(bounds, scene, x, width, s, measure_only=False):
     """Show attachment previews only when the draft has images."""
     from . import bridge_ui
     refs = bridge_ui.reference_images(scene)
     if not refs:
         return 0
-    y = 8 * s
+    y = 40 * s
     height = 64 * s
     if measure_only:
         return y + height
 
-# Attached images: thumbnails that open large, each with a remove button.
+    # Attached images: thumbnails that open large, each with a remove button.
     tile, gap = 52 * s, 8 * s
     cx, cy = x + 12 * s, y + 6 * s
     fit = max(1, int((width - 24 * s + gap) // (tile + gap)))
@@ -1480,7 +1506,7 @@ def draw_editor():
     # The conversation is drawn first; the header and composer bands then cover any overflow.
     composer_top = _draw_chat_attachments(bounds, scene, x, width, s,
                                   measure_only=True)
-    conv_bottom, conv_top = composer_top + 10 * s, rh - header_h
+    conv_bottom, conv_top = max(32 * s, composer_top) + 8 * s, rh - header_h
     bounds['conv'] = (0, conv_bottom, rw, conv_top - conv_bottom)
     if activity() or running:
         _draw_conversation(bounds, x, width, conv_bottom, conv_top, s, running, agent)
@@ -1490,9 +1516,10 @@ def draw_editor():
     _box(0, 0, region.width, conv_bottom, 0, BG)
 
     _draw_header(bounds, rw, rh, header_h, s, running, online)
+    _draw_composer_options(bounds, scene, rw, s, agent)
     _draw_chat_attachments(bounds, scene, x, width, s)
 
-    above = composer_top + 10 * s
+    above = conv_bottom + 2 * s
     if STATE['scroll'] > 30 * s:
         label = tr('Jump to latest')
         pill_w = _measure(label, 11 * s) + 26 * s
@@ -1553,40 +1580,31 @@ def _send_bounds(region):
     return (region.width - width - 8 * scale, (region.height - height) / 2, width, height)
 
 
-class BLENDRELAY_MT_composer_options(bpy.types.Menu):
-    bl_idname = 'BLENDRELAY_MT_composer_options'
-    bl_label = 'Chat Options'
-
-    def draw(self, context):
-        scene = context.scene
-        layout = self.layout
-        layout.prop(scene, 'blendrelay_agent_backend', text=tr('AI Agent'))
-        model_path, _ = _model_chip(scene, scene.blendrelay_agent_backend)
-        if model_path:
-            layout.prop(scene, model_path.removeprefix('scene.'), text=tr('Model'))
-        layout.prop(scene, 'blendrelay_task_mode', text=tr('Workflow'))
-        layout.separator()
-        layout.operator('blendrelay.paste_reference_image', text=tr('Paste Image'), icon='PASTEDOWN')
+def draw_prompt_field(layout, context, *, attachment=False):
+    row = layout.row(align=True)
+    left, _, _, _ = _send_bounds(context.region)
+    row.ui_units_x = max(4, (left - 12 * _ui_scale()) / (20 * _ui_scale()))
+    if attachment:
+        row.operator('blendrelay.browse_reference_image', text='', icon='ADD')
+    row.prop(context.scene, 'blendrelay_codex_prompt', text='', placeholder=tr('Type your message…'))
 
 
 def _draw_chat_header(self, context):
-    if not is_ai_space(context.space_data):
+    if is_ai_space(context.space_data):
+        draw_prompt_field(self.layout, context)
+    else:
         _original_node_header(self, context)
-        return
-
-    row = self.layout.row(align=True)
-    left, _, _, _ = _send_bounds(context.region)
-    row.ui_units_x = max(4, (left - 12 * _ui_scale()) / (20 * _ui_scale()))
-    row.operator('blendrelay.browse_reference_image', text='', icon='ADD')
-    row.menu(BLENDRELAY_MT_composer_options.bl_idname, text='', icon='PREFERENCES')
-    row.prop(context.scene, 'blendrelay_codex_prompt', text='', placeholder=tr('Type your message…'))
 
 
 def _draw_header_send():
     context = bpy.context
     if not is_ai_space(context.space_data):
         return
-    rect = _send_bounds(context.region)
+    draw_send_button(context.region)
+
+
+def draw_send_button(region):
+    rect = _send_bounds(region)
     running = _running()
     color = BAD if running else ACCENT
     _box(*rect, 5 * _ui_scale(), _alpha(color, .85), color)
@@ -1656,8 +1674,14 @@ def handle_header_event(context, event):
     # verify that the original press also landed on the visible send button.
     if event.type != 'LEFTMOUSE' or event.value != 'RELEASE':
         return False
-    for area in ai_areas(context.screen):
-        header = next((r for r in area.regions if r.type == 'HEADER'), None)
+    for area in context.screen.areas:
+        if is_ai_area(area):
+            region_type = 'HEADER'
+        elif area.type == 'VIEW_3D' and hud.viewport_input_enabled(context, area):
+            region_type = 'TOOL_HEADER'
+        else:
+            continue
+        header = next((r for r in area.regions if r.type == region_type), None)
         if not header or header.height < 2:
             continue
         x, y, width, height = _send_bounds(header)
@@ -2042,9 +2066,9 @@ class BLENDRELAY_MT_header_more(bpy.types.Menu):
 def register():
     bpy.utils.register_class(BlendRelayAITree)
     panels = _panel_classes()
-    for cls in (*panels, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more, BLENDRELAY_MT_composer_options):
+    for cls in (*panels, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more):
         bpy.utils.register_class(cls)
-    _classes[:] = [BLENDRELAY_MT_composer_options, BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
+    _classes[:] = [BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
                    *reversed(panels), BlendRelayAITree]
     if STATE['handler'] is None:
         STATE['handler'] = bpy.types.SpaceNodeEditor.draw_handler_add(draw_editor, (), 'WINDOW', 'POST_PIXEL')

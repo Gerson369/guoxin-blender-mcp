@@ -10,7 +10,7 @@ import math
 import time
 from pathlib import Path
 import bpy
-from .localization import simplified_chinese, tr
+from .localization import tr
 import blf
 import gpu
 from gpu_extras.batch import batch_for_shader
@@ -27,7 +27,6 @@ HUD_STATE = {
     'text_region': None,
     'text_drag': None,
     'text_pointer': False,
-    'native_input': False,
     'region_bounds': {},
     'dragging': None,
     'drag_start_mouse': (0, 0),
@@ -261,21 +260,9 @@ def _draw_prompt_editor(scene, bounds, x, y, width, height, scale, region,
                         hint='Enter for a new line · Ctrl+Enter to run'):
     editor = _prompt_editor(scene)
     size = 13 * scale
-    input_label = tr('Type text')
-    input_width = _prompt_measure(input_label, 11 * scale) + 14 * scale
-    clear_room = 24 * scale if bounds.get('prompt_clear') else 0
-    if width >= input_width + 110 * scale:
-        button = (x + width - input_width - 20 * scale - clear_room,
-                  y + height - 27 * scale, input_width, 20 * scale)
-        bounds['native_input_button'] = button
-        _draw_rounded_box(*button, 8 * scale, fill_color=(.13, .20, .29, 1),
-                          border_color=(.26, .39, .54, 1))
-        _draw_text_centered(input_label, *button, size=11 * scale, color=(.75, .88, 1, 1))
-    else:
-        input_width = 0
     line_height = max(16 * scale, max(9, int(size)) + 3 * scale)
     geometry = dict(x=x + 12 * scale, top=y + height - 22 * scale,
-                    width=max(1, width - 48 * scale - input_width - clear_room), size=size, line_height=line_height,
+                    width=max(1, width - 48 * scale), size=size, line_height=line_height,
                     visible=max(1, int((height - 20 * scale) / line_height)),
                     bottom=y + 6 * scale, region=region.as_pointer())
     bounds['prompt_editor'] = geometry
@@ -378,15 +365,6 @@ def _handle_prompt_event(context, event, bounds, rx, ry, region_key):
             editor.row_hint = max(0, min(len(editor.lines) - 1, row))
         return changed()
     if event.type == 'LEFTMOUSE' and event.value in ('PRESS', 'DOUBLE_CLICK') and inside(bounds.get('prompt')):
-        if inside(bounds.get('native_input_button')) or (
-            simplified_chinese() and not editor.text and not event.shift
-        ):
-            for area in context.screen.areas:
-                for region in area.regions:
-                    if region.as_pointer() == region_key:
-                        with context.temp_override(area=area, region=region):
-                            bpy.ops.blendrelay.native_prompt_input('INVOKE_DEFAULT')
-                        return {'RUNNING_MODAL'}
         HUD_STATE['typing'] = True
         HUD_STATE['text_region'] = region_key
         if inside(bounds.get('prompt_clear')):
@@ -832,53 +810,12 @@ def draw_viewport_hud():
 
 # ── Interactive Modal Controller ────────────────────────────────────────────
 
-class BR_OT_NativePromptInput(bpy.types.Operator):
-    """Insert text using Blender's native input method support."""
-    bl_idname = 'blendrelay.native_prompt_input'
-    bl_label = 'Type text'
-    bl_options = {'INTERNAL'}
-
-    text: bpy.props.StringProperty(options={'SKIP_SAVE'})
-
-    def invoke(self, context, event):
-        self.text = ''
-        self.scene_pointer = context.scene.as_pointer()
-        HUD_STATE['typing'] = False
-        HUD_STATE['text_drag'] = None
-        _prompt_pointer(context, False)
-        result = context.window_manager.invoke_props_dialog(
-            self, width=450, title=tr('Type text'), confirm_text=tr('Insert into draft'),
-        )
-        HUD_STATE['native_input'] = 'RUNNING_MODAL' in result
-        return result
-
-    def draw(self, context):
-        self.layout.label(text=tr('Use your input method, then insert the text into the draft.'))
-        field = self.layout.row()
-        field.activate_init = True
-        field.prop(self, 'text', text='')
-
-    def execute(self, context):
-        HUD_STATE['native_input'] = False
-        if not self.text or context.scene.as_pointer() != getattr(self, 'scene_pointer', None):
-            return {'CANCELLED'}
-        editor = _prompt_editor(context.scene)
-        editor.replace(self.text)
-        context.scene.blendrelay_codex_prompt = editor.text
-        return {'FINISHED'}
-
-    def cancel(self, context):
-        HUD_STATE['native_input'] = False
-
-
 class AF_OT_ViewportHUDModal(bpy.types.Operator):
     tr("""Interactive controller for the BlendRelay 3D Viewport floating AI command bar.""")
     bl_idname = 'blendrelay.viewport_hud_modal'
     bl_label = tr('BlendRelay Viewport HUD')
 
     def modal(self, context, event):
-        if HUD_STATE['native_input']:
-            return {'PASS_THROUGH'}
         from . import ai_editor
         scene = getattr(context, 'scene', None)
         hud_shown = bool(scene and getattr(scene, 'blendrelay_show_viewport_hud', False))
@@ -895,8 +832,6 @@ class AF_OT_ViewportHUDModal(bpy.types.Operator):
         mx, my = event.mouse_x, event.mouse_y
         if ai_editor.handle_dock_drag(context, event) or ai_editor.handle_header_event(context, event):
             return {'RUNNING_MODAL'}
-        target_area = None
-        target_region = None
 
         # A held chat scrollbar keeps the mouse even outside its editor.
         ai_area, ai_region = ai_editor.captured(context) or ai_editor.region_at(context, mx, my)
@@ -904,259 +839,6 @@ class AF_OT_ViewportHUDModal(bpy.types.Operator):
             HUD_STATE['hover'] = None
             return ai_editor.handle_event(context, event, ai_area, ai_region,
                                           mx - ai_region.x, my - ai_region.y)
-
-        from . import ai_workspace
-        if context.screen and hud_shown and not ai_workspace.is_active(context):
-            for area in context.screen.areas:
-                if area.type == 'VIEW_3D':
-                    if (area.x <= mx <= area.x + area.width and
-                            area.y <= my <= area.y + area.height):
-                        for r in area.regions:
-                            if r.type == 'WINDOW' and (r.x <= mx <= r.x + r.width and r.y <= my <= r.y + r.height):
-                                target_area = area
-                                target_region = r
-                                break
-                        if target_region:
-                            break
-
-        if not target_region:
-            _prompt_pointer(context, False)
-            if event.type in ('LEFTMOUSE', 'RIGHTMOUSE') and event.value == 'PRESS':
-                HUD_STATE['typing'] = False
-                HUD_STATE['text_drag'] = None
-            if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
-                HUD_STATE['text_drag'] = None
-            return {'PASS_THROUGH'}
-
-        rx = mx - target_region.x
-        ry = my - target_region.y
-        HUD_STATE['last_mouse'] = (rx, ry)
-
-        bounds = HUD_STATE['region_bounds'].get(target_region.as_pointer(), HUD_STATE.get('bounds', {}))
-        total_bounds = bounds.get('total')
-
-        def is_inside(rect):
-            if not rect:
-                return False
-            x0, y0, w0, h0 = rect
-            return (x0 <= rx <= x0 + w0) and (y0 <= ry <= y0 + h0)
-
-        _prompt_pointer(context, is_inside(bounds.get('prompt')) and
-                        not is_inside(bounds.get('prompt_clear')) and
-                        not is_inside(bounds.get('prompt_scrollbar')))
-
-        # ── Detect Dragged & Dropped Image onto HUD ──────────────────────────
-        act = context.active_object
-        if act and getattr(act, 'type', None) == 'EMPTY' and getattr(act, 'empty_display_type', None) == 'IMAGE':
-            if getattr(act, 'data', None) and getattr(act.data, 'filepath', None):
-                if is_inside(total_bounds):
-                    fp = bpy.path.abspath(act.data.filepath)
-                    if Path(fp).is_file():
-                        from . import bridge_ui
-                        bridge_ui.add_reference_images(context, [Path(fp)])
-                        try:
-                            bpy.data.objects.remove(act, do_unlink=True)
-                        except Exception:
-                            pass
-                        target_area.tag_redraw()
-
-        # ── Handle Ongoing Drag (Resize or Move) ─────────────────────────────
-        dragging = HUD_STATE.get('dragging')
-        if dragging:
-            if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
-                HUD_STATE['dragging'] = None
-                target_area.tag_redraw()
-                return {'RUNNING_MODAL'}
-
-            if event.type in ('MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'):
-                metrics = _hud_layout_metrics(
-                    target_region.width,
-                    target_region.height,
-                    getattr(scene, 'blendrelay_hud_width', 780),
-                    getattr(scene, 'blendrelay_hud_scale', 1.0),
-                    getattr(scene, 'blendrelay_hud_adaptive', True),
-                    manual_height=getattr(scene, 'blendrelay_hud_height', HUD_BASE_HEIGHT),
-                )
-                scale = max(.001, HUD_STATE['drag_start_scale'])
-                start_mx, start_my = HUD_STATE['drag_start_mouse']
-
-                if dragging in ('resize_top', 'resize_bottom', 'resize_corner'):
-                    direction = 1 if dragging == 'resize_top' else -1
-                    start_h = HUD_STATE['drag_start_height']
-                    new_h = max(90.0, min(900.0, (target_region.height - HUD_VIEWPORT_MARGIN) / scale,
-                                          start_h + direction * (my - start_my) / scale))
-                    scene.blendrelay_hud_height = round(new_h)
-                    if direction < 0:
-                        scene.blendrelay_hud_y_offset = HUD_STATE['drag_start_offset'][1] - (new_h - start_h) * scale
-                    if dragging != 'resize_corner':
-                        target_area.tag_redraw()
-                        return {'RUNNING_MODAL'}
-
-                if dragging in ('resize_right', 'resize_corner'):
-                    dx = (mx - start_mx) / scale
-                    new_w = max(500, min(4000, int(HUD_STATE['drag_start_width'] + dx * 2.0)))
-                    scene.blendrelay_hud_width = new_w
-                    target_area.tag_redraw()
-                    return {'RUNNING_MODAL'}
-
-                elif dragging == 'resize_left':
-                    dx = (start_mx - mx) / scale
-                    new_w = max(500, min(4000, int(HUD_STATE['drag_start_width'] + dx * 2.0)))
-                    scene.blendrelay_hud_width = new_w
-                    target_area.tag_redraw()
-                    return {'RUNNING_MODAL'}
-
-                elif dragging == 'move':
-                    dx = mx - start_mx
-                    dy = my - start_my
-                    off_x, off_y = HUD_STATE['drag_start_offset']
-                    scene.blendrelay_hud_x_offset = off_x + dx
-                    scene.blendrelay_hud_y_offset = off_y + dy
-                    target_area.tag_redraw()
-                    return {'RUNNING_MODAL'}
-
-        result = _handle_prompt_event(context, event, bounds, rx, ry, target_region.as_pointer())
-        if result is not None:
-            target_area.tag_redraw()
-            return result
-
-        # ── Mouse Wheel Zoom / Scale (Ctrl + Wheel) ─────────────────────────
-        if event.ctrl and is_inside(total_bounds):
-            if event.type == 'WHEELUPMOUSE':
-                cur = getattr(scene, 'blendrelay_hud_scale', 1.0)
-                scene.blendrelay_hud_scale = min(2.5, round(cur + 0.05, 2))
-                target_area.tag_redraw()
-                return {'RUNNING_MODAL'}
-            elif event.type == 'WHEELDOWNMOUSE':
-                cur = getattr(scene, 'blendrelay_hud_scale', 1.0)
-                scene.blendrelay_hud_scale = max(0.65, round(cur - 0.05, 2))
-                target_area.tag_redraw()
-                return {'RUNNING_MODAL'}
-
-        # ── Mouse Hover Tracking ────────────────────────────────────────────
-        if is_inside(total_bounds):
-            new_hover = None
-            # Prioritize interactive buttons and resize handles
-            check_keys = (
-                'resize_corner', 'resize_top', 'resize_bottom', 'resize_left', 'resize_right',
-                'btn_action', 'prompt_clear', 'prompt', 'btn_close', 'btn_console',
-                'scale_up', 'scale_down', 'scale_reset',
-                'header_drag',
-            )
-            for key in check_keys:
-                if is_inside(bounds.get(key)):
-                    new_hover = key
-                    break
-
-            if new_hover != HUD_STATE.get('hover'):
-                HUD_STATE['hover'] = new_hover
-                target_area.tag_redraw()
-        else:
-            if HUD_STATE.get('hover'):
-                HUD_STATE['hover'] = None
-                target_area.tag_redraw()
-
-        # ── Click & Drag Initiations on Floating Elements ────────────────────
-        if is_inside(total_bounds):
-            if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
-                # 1. Resize handles initiation
-                for rkey in ('resize_corner', 'resize_top', 'resize_bottom', 'resize_right', 'resize_left'):
-                    if is_inside(bounds.get(rkey)):
-                        # A direct resize is an explicit request for manual
-                        # width. Preserve the currently visible auto width so
-                        # the HUD does not jump when the drag begins.
-                        metrics = _hud_layout_metrics(
-                            target_region.width,
-                            target_region.height,
-                            getattr(scene, 'blendrelay_hud_width', 780),
-                            getattr(scene, 'blendrelay_hud_scale', 1.0),
-                            getattr(scene, 'blendrelay_hud_adaptive', True),
-                            manual_height=getattr(scene, 'blendrelay_hud_height', HUD_BASE_HEIGHT),
-                        )
-                        if rkey not in ('resize_top', 'resize_bottom') and getattr(scene, 'blendrelay_hud_adaptive', True):
-                            scene.blendrelay_hud_adaptive = False
-                            # Store both the effective scale and the matching
-                            # design width.  This keeps text, controls, and
-                            # physical width identical when manual resizing
-                            # begins instead of resetting the HUD to 100%.
-                            scene.blendrelay_hud_scale = round(metrics['scale'], 2)
-                            scene.blendrelay_hud_width = round(
-                                metrics['width'] / scene.blendrelay_hud_scale
-                            )
-                        HUD_STATE['dragging'] = rkey
-                        HUD_STATE['drag_start_mouse'] = (mx, my)
-                        HUD_STATE['drag_start_width'] = float(scene.blendrelay_hud_width)
-                        HUD_STATE['drag_start_scale'] = metrics['scale']
-                        HUD_STATE['drag_start_height'] = metrics['height'] / metrics['scale']
-                        HUD_STATE['drag_start_offset'] = (scene.blendrelay_hud_x_offset, scene.blendrelay_hud_y_offset)
-                        target_area.tag_redraw()
-                        return {'RUNNING_MODAL'}
-
-                # 2. Scale Zoom Buttons (+/- and reset)
-                if is_inside(bounds.get('scale_up')):
-                    cur = getattr(scene, 'blendrelay_hud_scale', 1.0)
-                    scene.blendrelay_hud_scale = min(2.5, round(cur + 0.1, 2))
-                    target_area.tag_redraw()
-                    return {'RUNNING_MODAL'}
-
-                if is_inside(bounds.get('scale_down')):
-                    cur = getattr(scene, 'blendrelay_hud_scale', 1.0)
-                    scene.blendrelay_hud_scale = max(0.65, round(cur - 0.1, 2))
-                    target_area.tag_redraw()
-                    return {'RUNNING_MODAL'}
-
-                if is_inside(bounds.get('scale_reset')):
-                    scene.blendrelay_hud_scale = 1.0
-                    scene.blendrelay_hud_width = 780
-                    scene.blendrelay_hud_height = 122
-                    scene.blendrelay_hud_adaptive = True
-                    scene.blendrelay_hud_x_offset = 0.0
-                    scene.blendrelay_hud_y_offset = 0.0
-                    target_area.tag_redraw()
-                    return {'RUNNING_MODAL'}
-
-                # 3. Action Button (Run Agent / Cancel)
-                if is_inside(bounds.get('btn_action')):
-                    from . import bridge_ui
-                    is_running = bool(bridge_ui.STATE.get('agent_process') or bridge_ui.STATE.get('codex_process'))
-                    if is_running:
-                        bpy.ops.blendrelay.cancel_agent()
-                    else:
-                        _submit_agent_prompt(context)
-                    target_area.tag_redraw()
-                    return {'RUNNING_MODAL'}
-
-                # 6. Console Toggle Button
-                if is_inside(bounds.get('btn_console')):
-                    _toggle_system_console()
-                    target_area.tag_redraw()
-                    return {'RUNNING_MODAL'}
-
-                # 7. Close Button
-                if is_inside(bounds.get('btn_close')):
-                    context.scene.blendrelay_show_viewport_hud = False
-                    HUD_STATE['typing'] = False
-                    _prompt_pointer(context, False)
-                    target_area.tag_redraw()
-                    if ai_editor.any_open(context):
-                        return {'RUNNING_MODAL'}  # Still needed by the AI editor.
-                    HUD_STATE['modal_active'] = False
-                    return {'CANCELLED'}
-
-                # 15. Header Drag-to-Move initiation
-                if is_inside(bounds.get('header_drag')):
-                    HUD_STATE['dragging'] = 'move'
-                    HUD_STATE['drag_start_mouse'] = (mx, my)
-                    HUD_STATE['drag_start_offset'] = (
-                        float(getattr(scene, 'blendrelay_hud_x_offset', 0.0)),
-                        float(getattr(scene, 'blendrelay_hud_y_offset', 0.0))
-                    )
-                    target_area.tag_redraw()
-                    return {'RUNNING_MODAL'}
-
-                # Empty HUD space is visually transparent to scene interaction.
-                # Let Blender use the click for normal object selection.
-                return {'PASS_THROUGH'}
 
         return {'PASS_THROUGH'}
 
@@ -1185,7 +867,6 @@ def _after_file_load(*_):
     """
     HUD_STATE['modal_active'] = False
     HUD_STATE['typing'] = False
-    HUD_STATE['native_input'] = False
     HUD_STATE['dragging'] = None
     HUD_STATE['text_drag'] = None
     from . import ai_editor
@@ -1194,11 +875,77 @@ def _after_file_load(*_):
         bpy.app.timers.register(_prompt_caret_tick, first_interval=.4)
 
 
+_original_tool_header = None
+_tool_header_areas = {}
+
+
+def viewport_input_enabled(context, area):
+    from . import ai_workspace
+    scene = getattr(context, 'scene', None)
+    return bool(scene and area and area.type == 'VIEW_3D' and scene.blendrelay_show_viewport_hud
+                and not ai_workspace.is_active(context))
+
+
+def _sync_viewport_input(window, restore=False):
+    with bpy.context.temp_override(window=window, screen=window.screen):
+        for area in window.screen.areas:
+            if area.type != 'VIEW_3D':
+                continue
+            header = next((r for r in area.regions if r.type == 'TOOL_HEADER'), None)
+            if header is None:
+                continue
+            space = area.spaces.active
+            pointer = area.as_pointer()
+            active = not restore and viewport_input_enabled(bpy.context, area)
+            if active:
+                if pointer not in _tool_header_areas:
+                    _tool_header_areas[pointer] = (space.show_region_tool_header, header.y > area.y + area.height / 2)
+                if not space.show_region_tool_header:
+                    space.show_region_tool_header = True
+                if header.height > 1 and header.y > area.y + area.height / 2:
+                    with bpy.context.temp_override(area=area, region=header):
+                        bpy.ops.screen.region_flip()
+            elif pointer in _tool_header_areas:
+                shown, was_top = _tool_header_areas.pop(pointer)
+                is_top = header.y > area.y + area.height / 2
+                if was_top != is_top and header.height > 1:
+                    with bpy.context.temp_override(area=area, region=header):
+                        bpy.ops.screen.region_flip()
+                space.show_region_tool_header = shown
+
+
+def _draw_viewport_prompt(self, context):
+    if not viewport_input_enabled(context, context.area):
+        _original_tool_header(self, context)
+        return
+    from . import ai_editor
+    ai_editor.draw_prompt_field(self.layout, context, attachment=True)
+
+
+def _draw_viewport_send():
+    context = bpy.context
+    if viewport_input_enabled(context, context.area):
+        from . import ai_editor
+        ai_editor.draw_send_button(context.region)
+
+
+def _draw_viewport_preview():
+    from . import ai_editor
+    ai_editor.draw_dock_preview(bpy.context)
+
+
 def register_hud():
-    """Register the viewport 2D draw handler."""
+    """Register the inline viewport input and docking preview."""
+    global _original_tool_header
+    header = bpy.types.VIEW3D_HT_tool_header
+    callbacks = header._dyn_ui_initialize()
+    _original_tool_header = callbacks[0]
+    callbacks[0] = _draw_viewport_prompt
+    HUD_STATE['tool_header_handler'] = bpy.types.SpaceView3D.draw_handler_add(
+        _draw_viewport_send, (), 'TOOL_HEADER', 'POST_PIXEL')
     if HUD_STATE['handler'] is None:
         HUD_STATE['handler'] = bpy.types.SpaceView3D.draw_handler_add(
-            draw_viewport_hud, (), 'WINDOW', 'POST_PIXEL'
+            _draw_viewport_preview, (), 'WINDOW', 'POST_PIXEL'
         )
     if not bpy.app.timers.is_registered(_prompt_caret_tick):
         bpy.app.timers.register(_prompt_caret_tick, first_interval=.4)
@@ -1207,6 +954,18 @@ def register_hud():
 
 
 def unregister_hud():
+    global _original_tool_header
+    handler = HUD_STATE.pop('tool_header_handler', None)
+    if handler is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(handler, 'TOOL_HEADER')
+    if _original_tool_header is not None:
+        callbacks = bpy.types.VIEW3D_HT_tool_header._dyn_ui_initialize()
+        if _draw_viewport_prompt in callbacks:
+            callbacks[callbacks.index(_draw_viewport_prompt)] = _original_tool_header
+        _original_tool_header = None
+    for window in bpy.context.window_manager.windows:
+        _sync_viewport_input(window, restore=True)
+    _tool_header_areas.clear()
     if _after_file_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_after_file_load)
     _prompt_pointer(bpy.context, False)
@@ -1221,12 +980,13 @@ def unregister_hud():
         HUD_STATE['handler'] = None
     HUD_STATE['modal_active'] = False
     HUD_STATE['typing'] = False
-    HUD_STATE['native_input'] = False
     HUD_STATE['dragging'] = None
 
 
 def ensure_hud_modal():
     """Launch the modal operator if the HUD is enabled and modal isn't running yet."""
+    for window in bpy.context.window_manager.windows:
+        _sync_viewport_input(window)
     if HUD_STATE.get('modal_active'):
         return
     from . import ai_editor
