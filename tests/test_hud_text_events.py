@@ -65,6 +65,19 @@ class HudTextEvents(unittest.TestCase):
         self.assertEqual(self.context.window_manager.clipboard, text)
         self.assertEqual(self.context.scene.blendrelay_codex_prompt, text)
 
+    def test_select_all_can_focus_the_draft_from_its_context_menu(self):
+        text = '第一行 🙂\n第二行草稿。'
+        self.context.scene.blendrelay_codex_prompt = text
+        self.context.window = SimpleNamespace(as_pointer=lambda: 42)
+        hud.select_draft_text(self.context, 1)
+        self.assertEqual(hud._prompt_editor(self.context.scene, 1).selection, (0, len(text)))
+        self.assertEqual(hud.HUD_STATE['text_window'], 42)
+        self.assertEqual(hud.HUD_STATE['text_region'], 1)
+        self.assertEqual(self.context.window_manager.clipboard, '')
+        self.event('X', x=120, ctrl=True)
+        self.assertEqual(self.context.window_manager.clipboard, text)
+        self.assertEqual(self.context.scene.blendrelay_codex_prompt, '')
+
     def test_other_window_does_not_intercept_copy(self):
         self.context.window = SimpleNamespace(as_pointer=lambda: 10)
         self.focus()

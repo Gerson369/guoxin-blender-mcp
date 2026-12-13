@@ -124,6 +124,46 @@ class PromptRewriteTests(unittest.TestCase):
         self.assertEqual(result, tuple(choices))
         self.assertNotIn('--image', launch.call_args.args[0])
 
+    def test_next_steps_rank_current_intent_over_earlier_directions(self):
+        request = '只分析桥头和土路之间的台阶，等我确认再改场景。'
+        reply = '已确认前两条路畅通。还没量桥头的高差。'
+        choice = '先量桥头和土路之间的高差，标出位置，等我确认后再修改。'
+        context = {
+            'recent_context': [{'role': 'user', 'text': '把整个区域的道路都重做。'}],
+            'latest_tool_observations': [{'action': '核对前两条路', 'reported_error': False}],
+            'scene_scope': {'name': '雨渡驿', 'active_object': '石桥·桥头'},
+        }
+        process = _process(_completed(json.dumps([choice], ensure_ascii=False)))
+        with patch.object(prompt_rewrite.subprocess, 'Popen', return_value=process):
+            result = prompt_rewrite.suggest_next('codex', request, reply, context=context)
+        rules, payload = _request_payload(process)
+        self.assertEqual(result, (choice,))
+        self.assertEqual(payload, {'request': request, 'reply': reply, 'context': context})
+        self.assertIn('latest request takes precedence', rules)
+        self.assertIn('recommendation first', rules)
+        self.assertIn('approval before edits', rules)
+
+    def test_next_steps_collapse_punctuation_only_duplicates_in_rank_order(self):
+        choices = ['先核对桥头高差。', '先核对桥头高差！', '比较前后两张截图。']
+        process = _process(_completed(json.dumps(choices, ensure_ascii=False)))
+        with patch.object(prompt_rewrite.subprocess, 'Popen', return_value=process):
+            result = prompt_rewrite.suggest_next('codex', SCREEN_DRAFT, SAMPLE_REWRITE)
+        self.assertEqual(result, (choices[0], choices[2]))
+
+    def test_long_followup_keeps_the_goal_and_later_constraints(self):
+        request = '检查桥头接缝。' + '桥' * 3100 + '先不改场景。'
+        reply = '石桥已连接土路。' + '路' * 8100 + '还没测桥头高差。'
+        process = _process(_completed('["先量桥头与土路之间的高差。"]'))
+        with patch.object(prompt_rewrite.subprocess, 'Popen', return_value=process):
+            prompt_rewrite.suggest_next('codex', request, reply)
+        _, payload = _request_payload(process)
+        self.assertLessEqual(len(payload['request']), 3000)
+        self.assertTrue(payload['request'].startswith('检查桥头接缝。'))
+        self.assertTrue(payload['request'].endswith('先不改场景。'))
+        self.assertLessEqual(len(payload['reply']), 8000)
+        self.assertTrue(payload['reply'].startswith('石桥已连接土路。'))
+        self.assertTrue(payload['reply'].endswith('还没测桥头高差。'))
+
 
 class RewriteContextTests(unittest.TestCase):
     def setUp(self):
@@ -166,6 +206,38 @@ class RewriteContextTests(unittest.TestCase):
         _, images = rewrite_context.build(SCREEN_DRAFT, self.activity, images=(self.outside,),
                                          trusted_image_root=self.runtime)
         self.assertEqual(images, (str(self.outside),))
+
+    def test_followup_keeps_related_user_constraints_and_only_current_tool_results(self):
+        request = '继续检查北岸石阶，先不要改场景。'
+        activity = [
+            *self.activity[:4],
+            {'kind': 'user', 'text': '北岸石阶先分析，尽量保留墙基。'},
+            {'kind': 'tool', 'label': '旧任务的测量', 'ok': True},
+            {'kind': 'footer', 'state': 'end'},
+            {'kind': 'user', 'text': request, 'images': [str(self.outside)]},
+            {'kind': 'tool', 'label': '核对北岸石阶的接缝', 'ok': True},
+            {'kind': 'tool', 'label': '量桥头的高差', 'ok': False},
+            {'kind': 'footer', 'state': 'end'},
+        ]
+        context = rewrite_context.build_followup(request, '上次接缝已检查。', activity)
+        self.assertIn({'role': 'user', 'text': '北岸石阶先分析，尽量保留墙基。'}, context['recent_context'])
+        self.assertEqual(context['latest_tool_observations'], [
+            {'action': '核对北岸石阶的接缝', 'reported_error': False},
+            {'action': '量桥头的高差', 'reported_error': True},
+        ])
+        self.assertNotIn(str(self.outside), json.dumps(context, ensure_ascii=False))
+
+    def test_short_confirmation_uses_the_reply_this_turn_to_link_earlier_constraints(self):
+        activity = [
+            {'kind': 'user', 'text': '南门桥头先量高差，保留现有桥面。'},
+            {'kind': 'footer', 'state': 'end'},
+            {'kind': 'user', 'text': '可以。'},
+            {'kind': 'footer', 'state': 'end'},
+        ]
+        context = rewrite_context.build_followup('可以。', '量完南门桥头高差，发现土路的坡面过陡。', activity)
+        self.assertEqual(context['recent_context'], [
+            {'role': 'user', 'text': '南门桥头先量高差，保留现有桥面。'},
+        ])
 
 
 if __name__ == '__main__':

@@ -158,14 +158,21 @@ def _key_monitor_block():
     def handle(_block, event):
         try:
             modifiers = call(event, 'modifierFlags', ct.c_ulong)
-            if modifiers & _COMMAND and not modifiers & (_CONTROL | _OPTION):
+            shortcut = modifiers & (_COMMAND | _CONTROL | _OPTION)
+            if shortcut in (_COMMAND, _CONTROL):
                 window = call(event, 'window')
+                if not window:
+                    window = call(call(cls('NSApplication'), 'sharedApplication'), 'keyWindow')
                 owner = _editors.get(call(window, 'firstResponder')) if window else None
                 if owner:
                     characters = call(event, 'charactersIgnoringModifiers')
                     key = call(characters, 'UTF8String', ct.c_char_p) if characters else None
-                    if key and owner.edit_shortcut(key.decode('utf-8').upper(), shift=bool(modifiers & _SHIFT)):
-                        return None
+                    if key:
+                        key = key.decode('utf-8').upper()
+                        if (shortcut == _COMMAND or key == 'A') and owner.edit_shortcut(
+                            key, shift=bool(modifiers & _SHIFT)
+                        ):
+                            return None
         except (AttributeError, OSError, RuntimeError, ValueError):
             pass  # Leave AppKit and Blender to dispatch any event we cannot handle.
         return event
@@ -200,16 +207,17 @@ def _unregister_shortcuts(composer):
 
 
 _tab_handlers = {}
-_delegate_callback = None
+_delegate_callbacks = ()
 
 
 @lru_cache(maxsize=1)
 def delegate_class():
     # A fresh class name also lets Blender reload the extension in development.
-    global _delegate_callback
-    signature = ct.CFUNCTYPE(ct.c_bool, Pointer, Pointer, Pointer, Pointer)
+    global _delegate_callbacks
+    command_signature = ct.CFUNCTYPE(ct.c_bool, Pointer, Pointer, Pointer, Pointer)
+    menu_signature = ct.CFUNCTYPE(Pointer, Pointer, Pointer, Pointer, Pointer, Pointer, ct.c_ulong)
 
-    @signature
+    @command_signature
     def command(_self, _selector, editor, action):
         if action != selector('insertTab:'):
             return False
@@ -219,16 +227,35 @@ def delegate_class():
         except (ReferenceError, RuntimeError):
             return False
 
-    _delegate_callback = command
+    @menu_signature
+    def context_menu(_self, _selector, editor, menu, _event, _index):
+        owner = _editors.get(editor)
+        try:
+            if not (menu and owner and not owner.marked() and owner.current()):
+                return menu
+            from .localization import tr
+            # Customize a copy so other NSTextViews keep AppKit's default menu.
+            custom = call(call(menu, 'copy'), 'autorelease')
+            item = call(custom, 'insertItemWithTitle:action:keyEquivalent:atIndex:', Pointer,
+                        (Pointer, Pointer, Pointer, ct.c_long), string(tr('Select all draft text')),
+                        selector('selectAll:'), string(''), 0)
+            send(item, 'setTarget:', Pointer, editor)
+            return custom
+        except (AttributeError, RuntimeError, ValueError):
+            return menu
+
+    _delegate_callbacks = (command, context_menu)
     _objc.objc_allocateClassPair.argtypes = [Pointer, ct.c_char_p, ct.c_size_t]
     _objc.objc_allocateClassPair.restype = Pointer
-    _objc.class_addMethod.argtypes = [Pointer, Pointer, signature, ct.c_char_p]
+    _objc.class_addMethod.argtypes = [Pointer, Pointer, Pointer, ct.c_char_p]
     _objc.class_addMethod.restype = ct.c_bool
     _objc.objc_registerClassPair.argtypes = [Pointer]
     _objc.objc_registerClassPair.restype = None
     name = ('BlendRelayDraftDelegate_' + uuid.uuid4().hex).encode('ascii')
     delegate = _objc.objc_allocateClassPair(cls('NSObject'), name, 0)
-    _objc.class_addMethod(delegate, selector('textView:doCommandBySelector:'), command, b'B@:@@')
+    _objc.class_addMethod(delegate, selector('textView:doCommandBySelector:'), ct.cast(command, Pointer), b'B@:@@')
+    _objc.class_addMethod(delegate, selector('textView:menu:forEvent:atIndex:'),
+                          ct.cast(context_menu, Pointer), b'@@:@@@Q')
     _objc.objc_registerClassPair(delegate)
     return delegate
 

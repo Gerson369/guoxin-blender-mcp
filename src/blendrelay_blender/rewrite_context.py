@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Collect bounded, relevant context for the prompt optimizer without Blender."""
+"""Collect bounded, relevant conversation context without Blender."""
 
 from itertools import islice
 from pathlib import Path
@@ -82,8 +82,8 @@ def _message(item):
     return text if len(text) <= _MESSAGE_LIMIT else text[:_MESSAGE_LIMIT].rstrip() + '…'
 
 
-def _history(draft, turns, *, has_attachments=False):
-    terms = _terms(draft)
+def _history(draft, turns, *, has_attachments=False, related_text=''):
+    terms = _terms(draft) | _terms(related_text)
     follow_up = bool(_FOLLOW_UP.search(draft) or _PAST_IMAGE.search(draft)
                      or (not has_attachments and _DEICTIC.search(draft)))
     selected = []
@@ -174,3 +174,27 @@ def build(draft, activity, *, images=(), trusted_image_root=None):
     if references:
         context['image_references'] = list(references.values())
     return context, tuple(str(path) for path in references)
+
+
+def build_followup(request, reply, activity):
+    """Keep earlier user guidance and the latest turn's tool observations distinct."""
+    latest = next((index for index in range(len(activity) - 1, -1, -1)
+                   if activity[index].get('kind') == 'user'), None)
+    if latest is None:
+        return {}
+    context = {}
+    messages = _history(request, _turns(activity[:latest]), related_text=reply,
+                        has_attachments=bool(activity[latest].get('images')))
+    if messages:
+        context['recent_context'] = messages
+    observations = []
+    for item in reversed(activity[latest + 1:]):
+        if item.get('kind') == 'tool':
+            action = str(item.get('label') or item.get('text') or '').strip()[:180]
+            if action:
+                observations.append({'action': action, 'reported_error': item.get('ok') is False})
+                if len(observations) == 10:
+                    break
+    if observations:
+        context['latest_tool_observations'] = list(reversed(observations))
+    return context

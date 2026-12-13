@@ -13,6 +13,7 @@ import re
 import queue
 import threading
 import time
+import uuid
 import bpy
 from .localization import simplified_chinese, tr, tr_template
 import gpu
@@ -44,7 +45,7 @@ STATE = {
     'hover': None,
     'dock_drag': None,
     'rewrite_job': None,
-    'queued_followup': None,
+    'queued_followups': [],
     'rewrite_originals': {},
     'text_selection': None,
     'followup_job': None,
@@ -627,7 +628,13 @@ def _tree():
 
 def _running():
     from . import bridge_ui
-    return bool(bridge_ui.STATE.get('agent_process') or bridge_ui.STATE.get('codex_process'))
+    return bool(bridge_ui.STATE.get('agent_process') or bridge_ui.STATE.get('codex_process')
+                or bridge_ui.STATE.get('pending_supplement'))
+
+
+def _supplement_pending():
+    from . import bridge_ui
+    return bridge_ui.STATE.get('pending_supplement') is not None
 
 
 def set_sidebar(window, area, show):
@@ -689,6 +696,18 @@ def draft_region(context):
         if _chat_bounds(context, area, region).get('prompt'):
             return area, region
     return None
+
+
+def handle_native_select_all(context, event):
+    if (event.type != 'A' or event.value != 'PRESS' or event.shift or event.alt
+            or not (event.ctrl or event.oskey)):
+        return False
+    editor = STATE['native']
+    owner = STATE['native_owner']
+    if (not editor or not owner or not STATE['native_visible'] or STATE['native_scene'] != context.scene
+            or owner[0] != context.window.as_pointer() or not editor.focused()):
+        return False
+    return editor.select_all()
 
 
 def _set_native_visible(visible):
@@ -1567,7 +1586,8 @@ def _draw_header(bounds, rw, rh, height, s, running, online):
 
     if running:
         pulse = .5 + .5 * math.sin(time.monotonic() * 5.0)
-        dot, label = (1.0, 0.72, 0.25, .55 + .45 * pulse), tr('Working')
+        label = tr('Switching to your supplement…') if _supplement_pending() else tr('Working')
+        dot = (1.0, 0.72, 0.25, .55 + .45 * pulse)
     elif not setup_check.ready():
         dot, label = (1.0, 0.72, 0.25, 1.0), tr('Setup needed')
     elif online:
@@ -1575,7 +1595,7 @@ def _draw_header(bounds, rw, rh, height, s, running, online):
     else:
         dot, label = FAINT, tr('Starts when you send')
     dot_x = left_end + 18 * s
-    if running:
+    if running and not _supplement_pending():
         # The header stays in view while the conversation scrolls, so it says what is going on.
         step, room = current_step(), x - 8 * s - (dot_x + 12 * s)
         if step and room > _measure(tr('Working · '), 11 * s) + 60 * s:
@@ -1742,19 +1762,25 @@ def _followup_scope(scene):
 
 
 def schedule_followups(scene, reply):
-    """Request three suggested actions for the completed Codex turn."""
-    from . import bridge_ui, prompt_rewrite
+    """Request actions grounded in the user's goal and the completed Codex turn."""
+    from . import bridge_ui, prompt_rewrite, rewrite_context
     items = activity()
     request = next((item['text'] for item in reversed(items) if item['kind'] == 'user'), '')
     executable = setup_check.find_executable(scene.blendrelay_codex_path.strip() or bridge_ui.default_codex_path())
     if not request or not reply or not executable or not STATE['handler']:
         return
+    hints = rewrite_context.build_followup(request, reply, items)
+    if bpy.context.scene == scene:
+        scope = _rewrite_scope(bpy.context)
+        hints['scene_scope'] = dict(name=scene.name, only_selected=scope['only_selected'],
+                                    active_object=scope['active_object'],
+                                    selection=[dict(name=name, type=kind) for name, kind in scope['selected_objects'][:16]])
     replies = queue.SimpleQueue()
     STATE['followup_job'] = (_followup_scope(scene), replies)
 
     def work():
         try:
-            replies.put(prompt_rewrite.suggest_next(executable, request, reply))
+            replies.put(prompt_rewrite.suggest_next(executable, request, reply, context=hints))
         except Exception:
             replies.put(())
 
@@ -1883,23 +1909,37 @@ def _draw_composer_options(bounds, scene, left, width, s, agent, running):
 
     x = camera[0] + icon_size + 10 * s
     _lines([(x - 5 * s, y + 5 * s), (x - 5 * s, y + 21 * s)], BORDER, s)
-    send_box = (right - 66 * s, y, 66 * s, icon_size)
-    has_draft = bool(scene.blendrelay_codex_prompt.strip())
-    hot = _click(bounds, 'composer_send', send_box) if has_draft else False
-    color = (0.51, 0.79, 1.0, 1.0) if has_draft else SURFACE_HI
+    send_label = tr('Send now' if running else 'Send')
+    narrow_actions = width < 260 * s
+    send_width = 34 * s if running and narrow_actions else max(64 * s, _measure(send_label, 11.5 * s) + 20 * s)
+    send_box = (right - send_width, y, send_width, icon_size)
+    enabled = bool(scene.blendrelay_codex_prompt.strip()) and not _supplement_pending()
+    hot = _click(bounds, 'composer_send', send_box) if enabled else False
+    color = (0.51, 0.79, 1.0, 1.0) if enabled else SURFACE_HI
     _box(*send_box, 8 * s, _alpha(color, 1 if hot else .88))
-    action = tr('Queue follow-up') if running else tr('Send')
-    ink = BG if has_draft else MUTED
+    ink = BG if enabled else MUTED
     bx, by, bw, bh = send_box
     if running:
-        hud._draw_text_centered(action, *send_box, size=11 * s, color=ink)
+        hud._draw_text_centered('↑' if narrow_actions else send_label, *send_box, size=11 * s, color=ink)
+        if hot:
+            bounds['rewrite_hint'] = tr('Continue the current task with this supplement')
     else:
-        hud._draw_text_centered(action, bx, by, bw - 12 * s, bh, size=11.5 * s, color=ink)
+        hud._draw_text_centered(send_label, bx, by, bw - 12 * s, bh, size=11.5 * s, color=ink)
         tip = bx + bw - 14 * s
         _lines([(tip - 3 * s, center_y), (tip, center_y + 3 * s), (tip + 3 * s, center_y)], ink, 1.4 * s)
         _lines([(tip, center_y + 3 * s), (tip, center_y - 4 * s)], ink, 1.4 * s)
-    right -= 72 * s
+    right -= send_width + 6 * s
     if running:
+        label = tr('Queue follow-up')
+        queue_width = icon_size if width < 290 * s else max(60 * s, _measure(label, 11 * s) + 16 * s)
+        queue_box = (right - queue_width, y, queue_width, icon_size)
+        hot = _click(bounds, 'composer_queue', queue_box) if enabled else False
+        _box(*queue_box, 8 * s, SURFACE_HI if hot else SURFACE)
+        hud._draw_text_centered('≡' if queue_width == icon_size else label, *queue_box, size=11 * s,
+                                color=TEXT if enabled else MUTED)
+        if hot:
+            bounds['rewrite_hint'] = label
+        right -= queue_width + 6 * s
         stop_box = (right - icon_size, y, icon_size, icon_size)
         hot = _click(bounds, 'composer_stop', stop_box)
         _box(*stop_box, 8 * s, SURFACE_HI if hot else SURFACE)
@@ -2200,9 +2240,48 @@ def _draft_marked(scene):
     return bool(editor and STATE['native_scene'] == scene and editor.marked())
 
 
+def draft_submission(scene):
+    from . import bridge_ui
+    return dict(draft=scene.blendrelay_codex_prompt,
+                attachments=tuple(bridge_ui.reference_images(scene)),
+                scene_refs=scene_references.snapshot(scene))
+
+
+def clear_submitted_draft(scene):
+    from . import bridge_ui
+    scene.blendrelay_codex_prompt = ''
+    bridge_ui.set_reference_images(scene, ())
+    scene.blendrelay_draft_scene_refs.clear()
+    if STATE['native'] and STATE['native_scene'] == scene:
+        STATE['native'].sync(scene)
+    tag_redraw()
+
+
+def own_followup(scene, submission, run=None):
+    return dict(submission, id=uuid.uuid4().hex, scene=scene.as_pointer(), file=bpy.data.filepath,
+                workspace=_chat['key'], chat=_chat['id'], run=run, status='waiting')
+
+
+def _queue_scope_matches(scene, entry):
+    workspace = scene.get('blendrelay_workspace_id', '')
+    return (entry['file'] == bpy.data.filepath and entry['chat'] == _chat['id']
+            and entry['workspace'] == _chat['key'] == workspace
+            and (entry['scene'] == scene.as_pointer() or bool(workspace and entry['file'])))
+
+
 def _queued_for(scene):
-    pending = STATE['queued_followup']
-    return pending if pending and pending['scene'] == scene.as_pointer() and pending['file'] == bpy.data.filepath else None
+    return [entry for entry in STATE['queued_followups'] if _queue_scope_matches(scene, entry)]
+
+
+def queued_attachment_paths():
+    return tuple(path for entry in STATE['queued_followups'] for path in entry['attachments'])
+
+
+def _selection_scope(context):
+    if not getattr(context.scene, 'blendrelay_only_selected', False):
+        return None
+    return tuple(sorted((obj.name, obj.library.filepath if obj.library else '')
+                        for obj in (getattr(context, 'selected_objects', ()) or ())))
 
 
 def _queue_followup(context):
@@ -2211,71 +2290,131 @@ def _queue_followup(context):
     run_id = bridge_ui.STATE.get('active_agent_run_id')
     if not run_id or not bridge_ui.run_is_here():
         _flash(tr('This draft belongs to another task. It was kept.'))
-        return
-    draft = scene.blendrelay_codex_prompt
-    if not draft.strip():
-        return
-    STATE['queued_followup'] = dict(
-        scene=scene.as_pointer(), file=bpy.data.filepath, run=run_id, draft=draft,
-        attachments=tuple(bridge_ui.reference_images(scene)), scene_refs=scene_references.snapshot(scene),
-        chat=_chat['id'], ready=False,
-    )
+        return False
+    submission = draft_submission(scene)
+    if not scene.is_editable or not submission['draft'].strip() or _draft_marked(scene):
+        return False
+    pending = own_followup(scene, submission, run_id)
+    pending['selection'] = _selection_scope(context)
+    STATE['queued_followups'].append(pending)
+    clear_submitted_draft(scene)
+    return True
+
+
+def keep_unsent_followup(entry):
+    entry.update(status='held', run=None)
+    STATE['queued_followups'].append(entry)
+    _flash(tr('Your supplement is saved in the pending list.'))
     tag_redraw()
 
 
 def transfer_queued_followup(old_run, new_run):
-    pending = STATE['queued_followup']
-    if pending and old_run and pending['run'] == old_run:
-        pending['run'] = new_run
+    if old_run and new_run:
+        for entry in STATE['queued_followups']:
+            if entry['run'] == old_run:
+                entry.update(run=new_run, status='waiting')
 
 
 def finish_queued_followup(run_id, success):
-    pending = STATE['queued_followup']
-    if not pending or not run_id or pending['run'] != run_id:
+    matches = [entry for entry in STATE['queued_followups'] if run_id and entry['run'] == run_id]
+    if not matches:
         return False
-    if success:
-        pending['ready'] = True
-    else:
-        STATE['queued_followup'] = None
-        _flash(tr('Follow-up kept in your draft.'))
+    for entry in matches:
+        entry.update(status='ready' if success else 'held', run=run_id if success else None)
+    if not success:
+        _flash(tr('Your supplement is saved in the pending list.'))
     tag_redraw()
     return success
 
 
 def _poll_queued_followup(context):
     from . import bridge_ui
-    pending = STATE['queued_followup']
-    if pending is None:
+    if _running() or bridge_ui.reported_run_id():
         return
+    pending = next((entry for entry in _queued_for(context.scene) if entry['status'] == 'ready'), None)
+    if not pending:
+        return
+    completed_run = pending['run']
+    if pending['scene'] != context.scene.as_pointer() or pending['selection'] != _selection_scope(context):
+        finish_queued_followup(completed_run, False)
+        _flash(tr('The scene or selection changed. Review the pending supplement.'))
+        return
+    try:
+        bridge_ui.start_agent(context, submission=pending)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+        finish_queued_followup(completed_run, False)
+        _flash(tr('Could not send the supplement: {error}', error=str(error)))
+        return
+    STATE['queued_followups'].remove(pending)
+    transfer_queued_followup(completed_run, bridge_ui.STATE.get('active_agent_run_id'))
+    tag_redraw()
+
+
+def _return_queued_followup(context, entry_id):
+    from . import bridge_ui
     scene = context.scene
-    if (_queued_for(scene) is None or (pending['chat'] and pending['chat'] != _chat['id'])
-            or scene.blendrelay_codex_prompt != pending['draft']
-            or tuple(bridge_ui.reference_images(scene)) != pending['attachments']
-            or scene_references.snapshot(scene) != pending['scene_refs']):
-        STATE['queued_followup'] = None
-        _flash(tr('Queue cleared. Review and send your current draft again.'))
+    pending = next((entry for entry in _queued_for(scene) if entry['id'] == entry_id), None)
+    if pending is None:
+        return False
+    if STATE['native'] and STATE['native_scene'] == scene:
+        if _draft_marked(scene):
+            return False
+        STATE['native'].sync(scene)
+    draft = draft_submission(scene)
+    # Returning an item also cancels its automatic send. A newer draft stays intact.
+    pending.update(status='held', run=None)
+    if draft['draft'].strip() or draft['attachments'] or draft['scene_refs']:
+        _flash(tr('Finish the current draft before returning this supplement.'))
         tag_redraw()
-        return
-    if pending['ready'] and not _running() and not _draft_marked(scene) and not STATE['rewrite_job']:
-        STATE['queued_followup'] = None
-        _send(context)  # Normal send owns draft and attachment cleanup after a successful launch.
+        return False
+    scene.blendrelay_codex_prompt = pending['draft']
+    images = bridge_ui.set_reference_images(scene, pending['attachments'])
+    references = scene_references.restore_snapshot(scene, pending['scene_refs'])
+    STATE['queued_followups'].remove(pending)
+    if len(images) < len(pending['attachments']) or references < len(pending['scene_refs']):
+        _flash(tr('The draft was restored. Some attachments are no longer available.'))
+    tag_redraw()
+    return True
+
+
+def _open_queue_menu(context, area, region):
+    def draw(menu, menu_context):
+        layout = menu.layout
+        layout.ui_units_x = 28
+        for index, entry in enumerate(_queued_for(menu_context.scene)):
+            if index:
+                layout.separator()
+            paused = entry['status'] == 'held'
+            layout.label(text=tr('Paused supplement' if paused else 'Queued supplement'))
+            scale = _ui_scale()
+            lines = _wrap(entry['draft'], 360 * scale, 13 * scale)
+            for line in lines[:2]:
+                layout.label(text=line)
+            if len(lines) > 2:
+                layout.label(text='…')
+            layout.operator(BR_OT_ReturnFollowup.bl_idname,
+                            text=tr('Return to draft' if paused else 'Cancel queue and return to draft'),
+                            icon='LOOP_BACK').entry_id = entry['id']
+
+    with context.temp_override(area=area, region=region):
+        context.window_manager.popup_menu(draw)
 
 
 def _draw_queue_notice(bounds, scene, x, y, width, scale, measure_only=False):
-    if not _queued_for(scene):
+    entries = _queued_for(scene)
+    if not entries:
         return 0
     height = 29 * scale
     if measure_only:
         return height
     box = (x, y, width, 25 * scale)
-    _box(*box, 7 * scale, SURFACE, BORDER)
-    cancel = (x + width - 26 * scale, y, 26 * scale, box[3])
-    hot = _click(bounds, 'cancel_followup', cancel)
-    if hot:
-        _box(*cancel, 7 * scale, SURFACE_HI)
-    hud._draw_text_centered('×', *cancel, size=14 * scale, color=TEXT)
-    label = _fit(tr('Follow-up queued · sends when this task finishes'), width - 41 * scale, 11 * scale)
-    _text(label, x + 9 * scale, y + 8 * scale, 11 * scale, TEXT)
+    hot = _click(bounds, 'manage_followups', box)
+    _box(*box, 7 * scale, SURFACE_HI if hot else SURFACE, BORDER)
+    queued = sum(entry['status'] != 'held' for entry in entries)
+    label = (tr('{count} queued supplements', count=queued) if queued == len(entries) else
+             tr('{count} pending supplements', count=len(entries)))
+    _text(_fit(label, width - 42 * scale, 11 * scale), x + 9 * scale, y + 8 * scale, 11 * scale, TEXT)
+    hud._draw_text_centered('›', x + width - 26 * scale, y, 26 * scale, box[3], size=16 * scale, color=TEXT)
     return height
 
 
@@ -2283,8 +2422,6 @@ def _send(context):
     if _running() or not hud._submit_agent_prompt(context):
         return {'CANCELLED'}
     from . import bridge_ui
-    if _queued_for(context.scene):
-        STATE['queued_followup'] = None
     STATE['rewrite_originals'].pop(context.scene.as_pointer(), None)
     job = STATE['rewrite_job']
     if job and job['scene'] == context.scene:
@@ -2313,7 +2450,7 @@ _original_node_header = None
 def _send_bounds(region):
     scale = _ui_scale()
     height = min(20 * scale, region.height - 4 * scale)
-    width = 72 * scale if region.type == 'HEADER' and _running() else 64 * scale
+    width = 64 * scale
     right = region.width - 8 * scale
     if region.type == 'HEADER':
         x, lane = _chat_lane(region.width, scale)
@@ -2321,9 +2458,21 @@ def _send_bounds(region):
     return (right - width, (region.height - height) / 2, width, height)
 
 
+def _header_actions(region):
+    running = _running()
+    rect = _send_bounds(region)
+    if region.type == 'TOOL_HEADER' and running:
+        return (('stop', rect, tr('Stop')),)
+    send = ('send', rect, tr('Send now' if running else 'Send'))
+    if not running:
+        return (send,)
+    x, y, width, height = rect
+    return (('queue', (x - width - 4 * _ui_scale(), y, width, height), tr('Queue follow-up')), send)
+
+
 def draw_prompt_field(layout, context, *, attachment=False):
     scale = _ui_scale()
-    left, _, _, _ = _send_bounds(context.region)
+    left = _header_actions(context.region)[0][1][0]
     inset = 8 * scale
     if not attachment:
         inset, _ = _chat_lane(context.region.width, scale)
@@ -2358,17 +2507,14 @@ def _draw_header_send():
 
 
 def draw_send_button(region):
-    rect = _send_bounds(region)
-    running = _running()
     from . import bridge_ui
     scene = bpy.context.scene
-    has_draft = bool(scene.blendrelay_codex_prompt.strip() or bridge_ui.reference_images(scene))
-    stop = running and region.type == 'TOOL_HEADER'
-    color = SURFACE_HI if stop else ACCENT if has_draft else SURFACE
-    label_color = TEXT if stop else BG if has_draft else FAINT
-    _box(*rect, 5 * _ui_scale(), color)
-    hud._draw_text_centered(tr('Stop' if stop else 'Queue follow-up' if running else 'Send'), *rect,
-                            size=11 * _ui_scale(), color=label_color)
+    has_draft = bool(scene.blendrelay_codex_prompt.strip() or bridge_ui.reference_images(scene)) and not _supplement_pending()
+    for action, rect, label in _header_actions(region):
+        color = ACCENT if action == 'send' and has_draft else SURFACE_HI if action == 'stop' else SURFACE
+        ink = BG if color == ACCENT else TEXT if action == 'stop' or has_draft else FAINT
+        _box(*rect, 5 * _ui_scale(), color)
+        hud._draw_text_centered(label, *rect, size=11 * _ui_scale(), color=ink)
 
 
 def _redraw_dock(window):
@@ -2463,13 +2609,13 @@ def handle_header_event(context, event):
         header = next((r for r in area.regions if r.type == region_type), None)
         if not header or header.height < 2:
             continue
-        x, y, width, height = _send_bounds(header)
-        left, bottom = header.x + x, header.y + y
-        if all(left <= px <= left + width and bottom <= py <= bottom + height for px, py in (
-            (event.mouse_x, event.mouse_y), (event.mouse_prev_press_x, event.mouse_prev_press_y),
-        )):
-            _send_after_native_edit(context.window, context.scene, region_type == 'TOOL_HEADER' and _running())
-            return True
+        for action, (x, y, width, height), _label in _header_actions(header):
+            left, bottom = header.x + x, header.y + y
+            if all(left <= px <= left + width and bottom <= py <= bottom + height for px, py in (
+                (event.mouse_x, event.mouse_y), (event.mouse_prev_press_x, event.mouse_prev_press_y),
+            )):
+                _send_after_native_edit(context.window, context.scene, action)
+                return True
     return False
 
 
@@ -2495,19 +2641,28 @@ def _unregister_chat_header():
         _original_node_header = None
 
 
-def _send_after_native_edit(window, scene, stop):
+def _send_after_native_edit(window, scene, action):
     """Run after Blender has committed the native field's active text edit."""
     def finish():
         try:
             if window.scene != scene:
                 return None
             with bpy.context.temp_override(window=window):
-                if stop:
+                if action == 'stop':
                     if _running():
                         bpy.ops.blendrelay.cancel_agent()
                 elif scene.blendrelay_codex_prompt.strip():
-                    if _running():
+                    if action == 'queue' and _running():
                         _queue_followup(bpy.context)
+                    elif _running():
+                        from . import bridge_ui
+                        try:
+                            bridge_ui.send_supplement(bpy.context, draft_submission(scene))
+                        except RuntimeError as error:
+                            _flash(str(error))
+                        else:
+                            clear_submitted_draft(scene)
+                        tag_redraw()
                     else:
                         _send(bpy.context)
         except ReferenceError:
@@ -2520,7 +2675,7 @@ def _send_after_native_edit(window, scene, stop):
 def _activate(context, area, region, key):
     name, _, argument = key.partition(':')
     editor = STATE['native'] if STATE['native_owner'] == _composer_owner(context.window, area) else None
-    if editor and name in {'agent', 'model', 'workflow', 'composer_options', 'followup_menu',
+    if editor and name in {'agent', 'model', 'workflow', 'composer_options', 'followup_menu', 'manage_followups',
                            'capture_viewport', 'attach', 'scene_refs', 'dock_grip', 'more', 'history'}:
         editor.sync(context.scene)
         STATE['native_menu'] = True
@@ -2548,18 +2703,15 @@ def _activate(context, area, region, key):
             with context.temp_override(area=area, region=region):
                 context.window_manager.popup_menu(draw)
     elif name == 'composer_stop':
-        _send_after_native_edit(context.window, context.scene, True)
-    elif name == 'cancel_followup':
-        if _queued_for(context.scene):
-            STATE['queued_followup'] = None
-            _flash(tr('Follow-up kept in your draft.'))
-            tag_redraw()
-    elif name == 'composer_send':
+        _send_after_native_edit(context.window, context.scene, 'stop')
+    elif name == 'manage_followups':
+        _open_queue_menu(context, area, region)
+    elif name in {'composer_send', 'composer_queue'}:
         if editor and STATE['native_scene'] == context.scene:
             if editor.marked():
                 return
             editor.sync(context.scene)
-        _send_after_native_edit(context.window, context.scene, False)
+        _send_after_native_edit(context.window, context.scene, 'queue' if name == 'composer_queue' else 'send')
     elif name == 'rewrite':
         if editor and STATE['native_scene'] == context.scene:
             if editor.marked():
@@ -2678,6 +2830,32 @@ class BR_OT_CopyFeedback(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _draft_selection_target(window, region):
+    return f'{window.as_pointer()}:{window.scene.as_pointer()}:{region.as_pointer()}'
+
+
+class BR_OT_SelectDraftText(bpy.types.Operator):
+    bl_idname = 'blendrelay.select_draft_text'
+    bl_label = 'Select all draft text'
+    bl_options = {'INTERNAL'}
+
+    target: bpy.props.StringProperty(options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        window = context.window
+        if not window:
+            return {'CANCELLED'}
+        for area in ai_areas(window.screen):
+            for region in area.regions:
+                if (region.type == 'WINDOW' and _draft_selection_target(window, region) == self.target
+                        and _chat_bounds(context, area, region).get('prompt')):
+                    hud.select_draft_text(context, region.as_pointer())
+                    STATE['text_selection'] = None
+                    area.tag_redraw()
+                    return {'FINISHED'}
+        return {'CANCELLED'}
+
+
 def _message_copy_menu(context, area, region, message):
     selection = STATE['text_selection']
     selected = _selected_message_text() if selection and selection['key'] == message['key'] else ''
@@ -2698,8 +2876,10 @@ def _draft_copy_menu(context, area, region):
     draft = editor.text
     if not draft:
         return
+    target = _draft_selection_target(context.window, region)
 
     def draw(menu, _context):
+        menu.layout.operator(BR_OT_SelectDraftText.bl_idname, text=tr('Select all draft text')).target = target
         if selected:
             menu.layout.operator(BR_OT_CopyFeedback.bl_idname, text=tr('Copy selection')).text = selected
         menu.layout.operator(BR_OT_CopyFeedback.bl_idname, text=tr('Copy draft')).text = draft
@@ -2717,6 +2897,17 @@ class BR_OT_UseFollowup(bpy.types.Operator):
 
     def execute(self, context):
         return _send_followup(context, self.suggestion)
+
+
+class BR_OT_ReturnFollowup(bpy.types.Operator):
+    bl_idname = 'blendrelay.return_followup'
+    bl_label = 'Return to draft'
+    bl_options = {'INTERNAL'}
+
+    entry_id: bpy.props.StringProperty(options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        return {'FINISHED'} if _return_queued_followup(context, self.entry_id) else {'CANCELLED'}
 
 
 class BR_OT_UseChatImage(bpy.types.Operator):
@@ -2812,7 +3003,7 @@ def handle_event(context, event, area, region, rx, ry):
     if bounds.get('prompt'):
         consumed = hud._handle_prompt_event(
             context, event, bounds, rx, ry, region.as_pointer(),
-            on_submit=lambda ctx: _send_after_native_edit(ctx.window, ctx.scene, False),
+            on_submit=lambda ctx: _send_after_native_edit(ctx.window, ctx.scene, 'send'),
             on_tab=lambda: _use_followup(context.scene, 0),
         )
         if consumed is not None:
@@ -2913,7 +3104,7 @@ def handle_event(context, event, area, region, rx, ry):
         # would take the release as a choice and change the setting by accident.
         pressed, STATE['pressed'] = STATE.get('pressed'), None
         began_on_button = False
-        if hit in {'rewrite', 'capture_viewport', 'composer_send', 'composer_stop', 'cancel_followup'}:
+        if hit in {'rewrite', 'capture_viewport', 'composer_send', 'composer_queue', 'composer_stop', 'manage_followups'}:
             left, bottom, width, height = bounds['click'][hit]
             px, py = event.mouse_prev_press_x - region.x, event.mouse_prev_press_y - region.y
             began_on_button = left <= px <= left + width and bottom <= py <= bottom + height
@@ -3054,9 +3245,9 @@ class BLENDRELAY_MT_header_more(bpy.types.Menu):
 def register():
     bpy.utils.register_class(BlendRelayAITree)
     panels = _panel_classes()
-    for cls in (*panels, BR_OT_CopyFeedback, BR_OT_UseFollowup, BR_OT_UseChatImage, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more):
+    for cls in (*panels, BR_OT_CopyFeedback, BR_OT_SelectDraftText, BR_OT_UseFollowup, BR_OT_ReturnFollowup, BR_OT_UseChatImage, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more):
         bpy.utils.register_class(cls)
-    _classes[:] = [BR_OT_CopyFeedback, BR_OT_UseFollowup, BR_OT_UseChatImage, BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
+    _classes[:] = [BR_OT_CopyFeedback, BR_OT_SelectDraftText, BR_OT_UseFollowup, BR_OT_ReturnFollowup, BR_OT_UseChatImage, BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
                    *reversed(panels), BlendRelayAITree]
     if STATE['handler'] is None:
         STATE['handler'] = bpy.types.SpaceNodeEditor.draw_handler_add(draw_editor, (), 'WINDOW', 'POST_PIXEL')
@@ -3086,7 +3277,7 @@ def unregister():
     STATE['dock_drag'] = None
     STATE['rewrite_job'] = None
     STATE['rewrite_originals'].clear()
-    STATE['queued_followup'] = None
+    STATE['queued_followups'].clear()
     STATE['followup_job'] = None
     STATE['followups'] = None
     chat_images.clear()

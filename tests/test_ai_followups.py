@@ -31,7 +31,7 @@ class FollowupActions(unittest.TestCase):
         self.enterContext(patch.dict(chat.STATE, dict(
             bounds={}, followups=(chat._followup_scope(self.scene), self.choices),
             native=None, native_scene=None, native_owner=None, lightbox=None,
-            pressed=None, scroll_drag=None, queued_followup=None, rewrite_job=None,
+            pressed=None, scroll_drag=None, queued_followups=[], rewrite_job=None,
             rewrite_originals={},
         )))
         self.enterContext(patch.dict(bridge_ui.STATE, agent_process=None, codex_process=None))

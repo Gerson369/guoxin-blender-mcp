@@ -660,8 +660,11 @@ def paste_clipboard_image(window=None):
         return False
     scene = window.scene
     data = Path(STATE['root'] or getattr(scene, 'blendrelay_runtime_dir', '') or default_root())
+    immediate = STATE.get('pending_supplement')
     path = read_clipboard_image(window, data / 'pasted_images',
-                                keep=[*reference_images(scene), *STATE.get('turn_references', [])])
+                                keep=[*reference_images(scene), *STATE.get('turn_references', []),
+                                      *ai_editor.queued_attachment_paths(),
+                                      *(immediate['entry']['attachments'] if immediate else ())])
     if path is None:
         message = 'No image on the clipboard'
     else:
@@ -965,8 +968,10 @@ def run_agent_reader(process, log_path, agent_name, final_path, conversation_pat
 
 
 def start_agent(context, prompt_override=None, use_region=False, verification_pass=False, *,
-                recovery=None, recovery_notes=''):
+                recovery=None, recovery_notes='', submission=None, continuation=None):
     disable_windows_quickedit()
+    if STATE.get('pending_supplement'):
+        raise RuntimeError(tr('The current task is taking your supplement.'))
     active_proc = STATE.get('agent_process') or STATE.get('codex_process')
     if active_proc and active_proc.poll() is not None:
         check_agent()
@@ -980,8 +985,12 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     recovered = recovery.record if recovery else None
     if recovered:
         use_region = recovered['context']['use_region']
-    prompt = (recovered['prompt'] if recovered else prompt_override or context.scene.blendrelay_codex_prompt).strip()
-    agent = recovered['agent'] if recovered else getattr(context.scene, 'blendrelay_agent_backend', agent_preferences.DEFAULT_AGENT)
+    elif continuation:
+        use_region = continuation['use_region']
+    draft = submission['draft'] if submission else context.scene.blendrelay_codex_prompt
+    prompt = (recovered['prompt'] if recovered else prompt_override or draft).strip()
+    prior = recovered or continuation
+    agent = prior['agent'] if prior else getattr(context.scene, 'blendrelay_agent_backend', agent_preferences.DEFAULT_AGENT)
     agent_name = agent_display_name(agent)
     if not prompt:
         raise RuntimeError(f'Enter a prompt for {agent_name}')
@@ -1045,7 +1054,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         if _CODEX_SOURCE != 'live':
             discover_codex_models()
         choice = getattr(context.scene, 'blendrelay_codex_model', MODEL_DEFAULT)
-        if not recovered and codex_model_unavailable(choice):
+        if not prior and codex_model_unavailable(choice):
             STATE['model_status'] = unavailable_model_notice(choice)
             print('[BlendRelay]', STATE['model_status'], flush=True)
             try:
@@ -1080,15 +1089,15 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
             )
         model = selected_model(context.scene, agent)
 
-    if recovered:
-        model = recovered['model']
+    if prior:
+        model = prior['model']
         if agent == 'CODEX' and model and codex_model_unavailable(model):
             raise RuntimeError(tr('The original task model is unavailable.'))
 
     root = Path(STATE['root'] or context.scene.blendrelay_runtime_dir).resolve()
     scene_root = general.workspace_root(root, context.scene)
     conversation_path = scene_root / 'conversations' / 'state.json'
-    resume_id = (recovered['session_id'] if recovered else
+    resume_id = (prior['session_id'] if prior else
                  conversation.load(conversation_path).get(agent) if context.scene.blendrelay_continue_conversation else None)
     sketch_data = sketch.payload(context.scene)
     sketch_viewport = STATE.get('sketch_viewport')
@@ -1137,7 +1146,17 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
             selection_view_paths = [str(image)]
         except Exception as error:
             STATE['status'] = f'Edit selection capture unavailable: {error}'
-    source_references = list(recovered['images']) if recovered else reference_images(context.scene)
+    if recovered:
+        source_references = list(recovered['images'])
+    elif submission:
+        source_references = list(submission['attachments'])
+        if any(not Path(path).is_file() for path in source_references):
+            raise RuntimeError(tr('An image attached to this follow-up is missing.'))
+        if continuation:
+            source_references.extend(path for path in continuation['attachments']
+                                     if path not in source_references and Path(path).is_file())
+    else:
+        source_references = reference_images(context.scene)
     if recovered and any(not Path(path).is_file() for path in source_references):
         raise RuntimeError(tr('A reference image for the paused task is missing.'))
     reference_image_paths = source_references
@@ -1272,8 +1291,14 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
                  'objects you created or edited before may be gone or different. Inspect the scene before '
                  'relying on them.\n') if STATE.get('scene_was_undone') else ''
     from . import scene_references
-    attached_scene_refs = (recovered['object_refs'] if recovered else
-                           () if verification_pass or prompt_override else scene_references.snapshot(context.scene))
+    if recovered:
+        attached_scene_refs = recovered['object_refs']
+    elif submission:
+        attached_scene_refs = submission['scene_refs']
+        if continuation:
+            attached_scene_refs = tuple(dict.fromkeys((*attached_scene_refs, *continuation['scene_refs'])))
+    else:
+        attached_scene_refs = () if verification_pass or prompt_override else scene_references.snapshot(context.scene)
     recovery_instruction = ''
     if recovered:
         recovery_instruction = (
@@ -1289,12 +1314,22 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         if recovered['verification_pass']:
             recovery_instruction += ('The last run had reached final verification. '
                                      'Check the saved result for missing work before closing the task.\n')
+    task_request = prompt
+    if continuation:
+        task_request = (f"{tr('Original request')}:\n{continuation['previous_request']}\n\n"
+                        f"{tr('Latest supplement')}:\n{prompt}")
+        recovery_instruction = (
+            '\nCONTINUE THE EXISTING BLENDER TASK WITH THE USER\'S SUPPLEMENT. '
+            'Use the latest supplement to update the previous request, and keep compatible requirements. '
+            'Inspect the live scene first. Work already done before the interruption may still exist. '
+            'Check what is present, then continue without repeating completed edits.\n'
+        )
     full_instructions = (
         system_instructions +
         ref_hint +
         undo_note +
         recovery_instruction +
-        f'\nUSER REQUEST:\n{prompt}\n' +
+        f'\nUSER REQUEST:\n{task_request}\n' +
         ref_block +
         selection_views_block +
         scene_references.prompt_block(attached_scene_refs) +
@@ -1412,14 +1447,16 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     STATE['agent_successful_edits']=0
     STATE['agent_verify_after']=bool(auto_verify and visual and task_mode=='BUILD' and not verification_pass)
     STATE['agent_is_verification']=bool(verification_pass)
-    if not verification_pass:STATE['agent_original_request']=prompt
+    if not verification_pass:
+        STATE['agent_original_request'] = prompt
+        STATE['agent_task_request'] = task_request
     try:
         # Every turn gets a save point, whatever kind of work it is: animation, materials
         # and lighting change the scene as much as a build does, and Undo needs somewhere to go back to.
         if not verification_pass and not recovered:
             before=general.checkpoint(root,f'Before AI: {prompt[:70]}')
             print(f"[BlendRelay] Recovery checkpoint saved (version: {before['version_id'][:8]}).",flush=True)
-            payload = dict(prompt=prompt, agent=agent, model=model or '', session_id=resume_id or '',
+            payload = dict(prompt=task_request, agent=agent, model=model or '', session_id=resume_id or '',
                            chat_id=ai_editor.reserve_turn_chat(), checkpoint=before['version_id'],
                            task_mode=task_mode, context=recovery_context, images=source_references,
                            object_refs=attached_scene_refs, turn_id=uuid.uuid4().hex)
@@ -1467,7 +1504,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
             print(f'[BlendRelay] Could not save the task phase: {error}', flush=True)
     STATE['status'] = f'{agent_name} ({model}) is working on the Blender prompt…'
     if not verification_pass:
-        STATE['turn_references'] = list(source_references) if recovered else []
+        STATE['turn_references'] = list(source_references)
     if recovered:
         ai_editor.reopen_recoverable_turn(recovered)
         feed(tr('Automatically resumed · checking the reopened scene'), 'status')
@@ -1477,11 +1514,12 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
         feed('Verify the scene against my request and fix what is off', 'user', reference_images(context.scene))
     else:
         display_prompt = prompt
-        if attached_scene_refs:
-            labels = [scene_references.label(kind, name) for kind, name, _ in attached_scene_refs]
+        display_refs = submission['scene_refs'] if submission else attached_scene_refs
+        if display_refs:
+            labels = [scene_references.label(kind, name) for kind, name, _ in display_refs]
             display_prompt += '\n\n' + tr('Scene references') + '\n' + '\n'.join(labels)
-        feed(display_prompt, 'user', reference_images(context.scene))
-        if context.scene.is_editable:
+        feed(display_prompt, 'user', submission['attachments'] if submission else reference_images(context.scene))
+        if not submission and context.scene.is_editable:
             context.scene.blendrelay_draft_scene_refs.clear()
     if before:
         feed(before['version_id'], 'checkpoint')  # What this turn's Undo goes back to.
@@ -1559,7 +1597,7 @@ def check_agent():
             feed(text, kind)
     if not own_scene:
         verify_after=False
-    original_request=STATE.get('agent_original_request','')
+    original_request=STATE.get('agent_task_request') or STATE.get('agent_original_request','')
     recovered=STATE.get('agent_recovered_errors',0)
     STATE['agent_process'] = None
     STATE['codex_process'] = None
@@ -1581,10 +1619,6 @@ def check_agent():
             if not views:
                 shot=general.screenshot(root,max_dimension=1024 if quality=='MAXIMUM' else 768)
                 views=[shot['path']] if shot.get('path') else []
-            # The check sees the message's own images and the fresh views; the views do not
-            # stay attached afterwards, and neither do images the chat already sent.
-            kept=reference_images(bpy.context.scene)
-            set_reference_images(bpy.context.scene,[*STATE.get('turn_references',[]),*kept,*views])
             feed('', 'image', views)
             verify_prompt=(f'FINAL VISUAL AUDIT AND REPAIR. Original user goal: {original_request}\n'
                 f'{len(views)} fresh Blender overview images are attached. Inspect the actual result for missing requested elements, '
@@ -1592,11 +1626,12 @@ def check_agent():
                 'floating objects, intersections and camera framing. Use BlendRelay to make every useful correction. '
                 'Capture a final viewport image after corrections. If it is already strong, preserve it and report that.')
             print('[BlendRelay] Starting automatic visual audit and repair pass.',flush=True)
-            try:
-                start_agent(bpy.context,prompt_override=verify_prompt,verification_pass=True)
-                ai_editor.transfer_queued_followup(run_id, STATE['active_agent_run_id'])
-            finally:
-                set_reference_images(bpy.context.scene,kept)
+            # Take only the completed turn's images and the audit views. The user
+            # may be attaching images to a different, still unsent draft.
+            audit = dict(draft=verify_prompt, scene_refs=(),
+                         attachments=tuple(dict.fromkeys((*STATE.get('turn_references', ()), *views))))
+            start_agent(bpy.context, verification_pass=True, submission=audit)
+            ai_editor.transfer_queued_followup(run_id, STATE['active_agent_run_id'])
             return
         except Exception as verify_error:
             failure=f'Automatic visual verification could not start: {verify_error}'
@@ -1755,7 +1790,9 @@ def timer():
         STATE['need_redraw'] = False
         redraw()
     try:
-        check_codex()
+        poll_supplement(bpy.context)
+        if not STATE.get('pending_supplement'):
+            check_codex()
     except Exception as error:
         # A timer whose callback raises is removed by Blender, and the bridge would stop polling.
         print(f'[BlendRelay] Could not finish the task that ended: {error}', flush=True)
@@ -1763,7 +1800,7 @@ def timer():
         stop_run_if_scene_changed()
     except Exception as error:
         print(f'[BlendRelay] Could not check the scene of the running task: {error}', flush=True)
-    if not bpy.app.background and bpy.context.window:
+    if not bpy.app.background and bpy.context.window and not STATE.get('pending_supplement'):
         recover_open_project(bpy.context)
     viewport_hud.ensure_hud_modal()
     c=STATE['connection']
@@ -1895,6 +1932,7 @@ class BR_OT_CancelAgent(bpy.types.Operator):
     bl_label = 'Cancel AI Agent Task'
     bl_description = 'Terminate the currently running AI agent task'
     def execute(self, context):
+        _retain_supplement()
         stop_agent_run('Task cancelled by user')
         return {'FINISHED'}
 
@@ -1968,15 +2006,15 @@ def stop_run_if_scene_changed():
     return False
 
 
-def stop_agent_run(status, note='', *, pause=False):
+def stop_agent_run(status, note='', *, pause=False, preserve_followups=False, remote_interrupted=False):
     """Stop the running agent, if any, and close its turn in the chat. Returns whether one ran."""
     proc = STATE.get('agent_process') or STATE.get('codex_process')
     if not proc:
         return False
     try:
         # The whole process tree: an npm .cmd shim would otherwise leave the agent running.
-        agent_process.cancel(
-            proc, backend=STATE.get('agent_backend', ''),
+        proc.blendrelay_stop_worker = agent_process.cancel(
+            proc, backend='' if remote_interrupted else STATE.get('agent_backend', ''),
             session_id=getattr(proc, 'agent_session_id', ''),
             executable=getattr(proc, 'agent_executable', ''),
         )
@@ -1985,10 +2023,12 @@ def stop_agent_run(status, note='', *, pause=False):
     if STATE.get('active_agent_run_id'):
         with ai_editor._lock:  # From here no line of this run reaches the chat (see feed).
             STATE['stopped_runs'].add(STATE['active_agent_run_id'])
-        STATE['stopping_run'] = (STATE['active_agent_run_id'], proc, time.monotonic() + STOPPING_SECONDS)
+        deadline = float('inf') if preserve_followups else time.monotonic() + STOPPING_SECONDS
+        STATE['stopping_run'] = (STATE['active_agent_run_id'], proc, deadline)
     will_resume = pause and STATE.get('recovery_lease') is not None
     finish_recovery(pause=will_resume, process=proc)
-    ai_editor.finish_queued_followup(STATE.get('active_agent_run_id'), False)
+    if not preserve_followups:
+        ai_editor.finish_queued_followup(STATE.get('active_agent_run_id'), False)
     STATE['agent_process'] = None
     STATE['codex_process'] = None
     STATE['active_agent_run_id'] = None
@@ -2004,6 +2044,107 @@ def stop_agent_run(status, note='', *, pause=False):
     return True
 
 
+def send_supplement(context, submission):
+    """Hand off a live task to a new turn with an additional user message."""
+    if STATE.get('pending_supplement'):
+        raise RuntimeError(tr('The current task is taking your supplement.'))
+    process = STATE.get('agent_process') or STATE.get('codex_process')
+    run = STATE.get('active_agent_run_id')
+    if not process or not run or not run_is_here():
+        raise RuntimeError(tr('This draft belongs to another task. It was kept.'))
+    scene = context.scene
+    previous = STATE.get('recovery_payload') or {}
+    scope = previous.get('context', {})
+    if scope and scope['permissions'] != recovery_permissions(scene):
+        raise RuntimeError(tr('The task permissions changed. The supplement was kept.'))
+    entry = ai_editor.own_followup(scene, submission, run=run)
+    continuation = dict(agent=STATE['agent_backend'], model=STATE['agent_model'],
+                        use_region=scope.get('use_region', False),
+                        previous_request=STATE.get('agent_task_request') or STATE['agent_original_request'],
+                        attachments=tuple(STATE.get('turn_references', ())),
+                        scene_refs=tuple(tuple(ref) for ref in previous.get('object_refs', ())))
+    job = dict(entry=entry, process=process, continuation=continuation, scene=scene,
+               permissions=recovery_permissions(scene), selection=ai_editor._selection_scope(context),
+               edit_mode=context.mode, deadline=time.monotonic() + STOPPING_SECONDS,
+               remote_worker=None, stopped=False)
+    if continuation['agent'] == 'OPENCODE':
+        session = getattr(process, 'agent_session_id', '')
+        executable = getattr(process, 'agent_executable', '')
+        if not session or not executable:
+            raise RuntimeError(tr('OpenCode has not opened a session yet. Try again or queue the supplement.'))
+
+        def interrupt():
+            job['remote_interrupted'] = agent_process.interrupt_opencode(executable, session)
+
+        job['remote_worker'] = threading.Thread(target=interrupt, name='blendrelay-interrupt-opencode', daemon=True)
+        job['remote_worker'].start()
+    STATE['pending_supplement'] = job
+    if not job['remote_worker']:
+        _stop_for_supplement(job)
+    redraw()
+
+
+def _stop_for_supplement(job):
+    job['stopped'] = stop_agent_run(
+        'Task redirected by a supplement', tr('Switching to your supplement…'),
+        preserve_followups=True, remote_interrupted=job.get('remote_interrupted', False),
+    )
+
+
+def _retain_supplement(message=''):
+    job = STATE.pop('pending_supplement', None)
+    if not job:
+        return
+    entry = job['entry']
+    if job['stopped']:
+        ai_editor.finish_queued_followup(entry['run'], False)
+    ai_editor.keep_unsent_followup(entry)
+    if message:
+        ai_editor._flash(message)
+    redraw()
+
+
+def poll_supplement(context):
+    job = STATE.get('pending_supplement')
+    if not job:
+        return
+    entry, process = job['entry'], job['process']
+    scene = context.scene
+    if (scene != job['scene'] or not same_file(entry['file'], bpy.data.filepath)
+            or entry['chat'] != ai_editor._chat['id']):
+        _retain_supplement()
+        return
+    if not job['stopped']:
+        worker = job['remote_worker']
+        if worker and worker.is_alive():
+            return
+        if not job.get('remote_interrupted') or STATE.get('active_agent_run_id') != entry['run']:
+            _retain_supplement(tr('The active task could not be interrupted. Your supplement was kept.'))
+            return
+        _stop_for_supplement(job)
+    worker = getattr(process, 'blendrelay_stop_worker', None)
+    if process.poll() is None or (worker and worker.is_alive()):
+        if time.monotonic() >= job['deadline']:
+            _retain_supplement(tr('The active task could not be interrupted. Your supplement was kept.'))
+        return
+    if job['permissions'] != recovery_permissions(scene):
+        _retain_supplement(tr('The task permissions changed. The supplement was kept.'))
+        return
+    if job['edit_mode'] != context.mode or job['selection'] != ai_editor._selection_scope(context):
+        _retain_supplement(tr('The scene or selection changed. Review the pending supplement.'))
+        return
+    STATE.pop('pending_supplement', None)
+    continuation = job['continuation']
+    continuation['session_id'] = getattr(process, 'agent_session_id', '')
+    try:
+        start_agent(context, submission=entry, continuation=continuation)
+    except Exception as error:
+        STATE['pending_supplement'] = job
+        _retain_supplement(tr('Could not send the supplement: {error}', error=str(error)))
+        return
+    ai_editor.transfer_queued_followup(entry['run'], STATE['active_agent_run_id'])
+
+
 @persistent
 def stop_run_for_other_scene(_unused=None):
     """After a file is opened: the timer checks the same about every tick, this is at once."""
@@ -2011,6 +2152,7 @@ def stop_run_for_other_scene(_unused=None):
         # The run's own request opened it (a restore): the run goes on in that file.
         STATE['agent_file'] = bpy.data.filepath
         return
+    _retain_supplement()
     STATE.pop('recovery_seen', None)
     process = STATE.get('agent_process') or STATE.get('codex_process')
     if not process:
@@ -2480,7 +2622,7 @@ class BR_OT_NewConversation(bpy.types.Operator):
 
     def execute(self, context):
         process = STATE.get('agent_process') or STATE.get('codex_process')
-        if process and process.poll() is None:
+        if STATE.get('pending_supplement') or (process and process.poll() is None):
             self.report({'WARNING'}, tr('Wait for the current task to finish'))
             return {'CANCELLED'}
         workspace = context.scene.get('blendrelay_workspace_id')

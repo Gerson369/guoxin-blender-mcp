@@ -29,6 +29,19 @@ def snapshot(scene):
                  for _, kind, item in entries(scene))
 
 
+def restore_snapshot(scene, references):
+    """Reattach the queued references that are still present in this scene."""
+    if not references:
+        return 0
+    candidates = {
+        (kind, item.name, item.library.filepath if item.library else ''): item
+        for kind, items in (('OBJECT', scene.objects), ('COLLECTION', scene.collection.children_recursive))
+        for item in items
+    }
+    items = (scene.collection if ref[0] == SCENE_COLLECTION else candidates.get(ref) for ref in references)
+    return attach(scene, (item for item in items if item is not None))
+
+
 def prompt_block(references):
     if not references:
         return ''

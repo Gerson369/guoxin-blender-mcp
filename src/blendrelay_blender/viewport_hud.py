@@ -409,8 +409,9 @@ def _handle_prompt_event(context, event, bounds, rx, ry, region_key, *, on_submi
         if not (on_tab and on_tab()):
             clear_prompt_focus()
         return {'RUNNING_MODAL'}
-    if command and event.type == 'A':
-        editor.select_all()
+    if command and event.type == 'A' and not (event.shift or getattr(event, 'alt', False)):
+        select_draft_text(context, region_key)
+        return {'RUNNING_MODAL'}
     elif command and event.type in ('C', 'X'):
         if editor.selected_text:
             context.window_manager.clipboard = editor.selected_text
@@ -455,6 +456,13 @@ def _handle_prompt_event(context, event, bounds, rx, ry, region_key, *, on_submi
     else:
         return None
     return changed()
+
+
+def select_draft_text(context, region_key):
+    window = getattr(context, 'window', None)
+    _prompt_editor(context.scene, region_key).select_all()
+    HUD_STATE.update(typing=True, text_drag=None, text_region=region_key, cursor_time=time.monotonic(),
+                     text_window=window.as_pointer() if window is not None else None)
 
 
 def clear_prompt_focus():
@@ -864,7 +872,8 @@ class AF_OT_ViewportHUDModal(bpy.types.Operator):
                 _prompt_pointer(context, False)
             return {'PASS_THROUGH'}
 
-        if ai_editor.handle_dock_drag(context, event) or ai_editor.handle_header_event(context, event):
+        if (ai_editor.handle_native_select_all(context, event) or ai_editor.handle_dock_drag(context, event)
+                or ai_editor.handle_header_event(context, event)):
             return {'RUNNING_MODAL'}
         mx, my = event.mouse_x, event.mouse_y
         owner_focused = HUD_STATE['typing'] and HUD_STATE['text_window'] == self._owner
