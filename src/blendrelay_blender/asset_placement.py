@@ -245,7 +245,7 @@ class GroundPlan:
     pad: tuple | None = None
 
 
-def ground_plan(context, obj, *, extra_excluded=(), update=True, dependable_ground_only=False):
+def ground_plan(context, obj, *, extra_excluded=(), update=True, dependable_ground_only=False, ground=None):
     if (obj is None or not obj.visible_get(view_layer=context.view_layer)
             or (obj.type != 'MESH' and assets.asset_root(obj) != obj)):
         raise ValueError('Select a movable mesh or organized asset in Object Mode.')
@@ -269,11 +269,27 @@ def ground_plan(context, obj, *, extra_excluded=(), update=True, dependable_grou
     points = asset_check.underside_samples(footing, depsgraph, units)
     if not points:
         raise ValueError('The asset footing could not be sampled.')
-    supports = surfaces_available(footing, points, depsgraph, units, excluded)
-    if dependable_ground_only:
-        from .smart_ground import is_ground_surface
-        supports = [support for support in supports if is_ground_surface(support[0].original)]
-    heights = [support_height(supports, point, .12 / units, 1.62 / units) for point in points]
+    if ground is not None and not is_stair:
+        from . import scatter_ground
+        soil, water = scatter_ground._surfaces(context, (ground,), excluded)
+        hits = [scatter_ground._terrain_height(soil, water, point, units,
+                                               depth_m=scatter_ground.EXPLICIT_DOWNWARD_REACH_M,
+                                               rise_m=scatter_ground.EXPLICIT_UPWARD_REACH_M) for point in points]
+        if any(reason == 'submerged' for _, reason in hits):
+            raise ValueError('Chosen ground under the model is submerged.')
+        if any(reason == 'ambiguous_ground' for _, reason in hits):
+            raise ValueError('Chosen ground has multiple possible support levels.')
+        if any(reason == 'overhang' for _, reason in hits):
+            raise ValueError('Terrain blocks the vertical path')
+        heights = [height if reason != 'steep' else None for height, reason in hits]
+    else:
+        supports = surfaces_available(footing, points, depsgraph, units, excluded)
+        if ground is not None:
+            supports = [support for support in supports if support[0].original == ground]
+        elif dependable_ground_only:
+            from .smart_ground import is_ground_surface
+            supports = [support for support in supports if is_ground_surface(support[0].original)]
+        heights = [support_height(supports, point, .12 / units, 1.62 / units) for point in points]
     deltas = [height - point.z for point, height in zip(points, heights) if height is not None]
     required_fraction = .85 if is_stair else .65
     if len(deltas) < max(1, len(points) * required_fraction):

@@ -22,6 +22,9 @@ _Z = Vector((0, 0, 1))
 _CROWN_LEVELS = ((.23, .73), (.41, .86), (.58, 1.0))
 _MAX_SHIFT_M = 2.5
 _ROOT_EMBED_M = .16
+EXPLICIT_DOWNWARD_REACH_M = 20.0
+EXPLICIT_UPWARD_REACH_M = .12
+_PLANTED_SUPPORT_RISE_M = .44
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,12 @@ class TreeMove:
 
 
 @dataclass(frozen=True)
+class Issue:
+    reason: str
+    base: Vector
+
+
+@dataclass(frozen=True)
 class Plan:
     source: bpy.types.Object
     ground: tuple | None
@@ -49,6 +58,7 @@ class Plan:
     willow: int
     skip_reasons: tuple
     signature: tuple
+    issues: tuple = ()
 
     @property
     def segments(self):
@@ -61,6 +71,7 @@ class _Stem:
     base: Vector
     height: float
     lean: Vector
+    footing: tuple
 
 
 @dataclass(frozen=True)
@@ -117,24 +128,27 @@ def _islands(mesh):
     return tuple(tuple(indices) for indices in groups.values())
 
 
-def _stems(obj, units):
+def _stems(obj, units, issues=None):
     points = tuple(obj.matrix_world @ vert.co for vert in obj.data.vertices)
     islands = _islands(obj.data)
     stems = []
     for indices in islands:
-        if len(indices) != 10:
-            continue
-        levels = sorted((points[index] for index in indices), key=lambda value: value.z)
-        bottom = sum(levels[:5], Vector()) / 5
-        top = sum(levels[5:], Vector()) / 5
-        if (max((abs(point.z - bottom.z) for point in levels[:5])) * units > .004
-                or max((abs(point.z - top.z) for point in levels[5:])) * units > .004
-                or not .5 <= (top.z - bottom.z) * units <= 12):
-            continue
-        lean = (top.xy - bottom.xy) / (top.z - bottom.z)
-        if lean.length > .2:
-            continue
-        stems.append(_Stem(indices, bottom, (top.z - bottom.z) / .88, lean))
+        if len(indices) == 10:
+            levels = sorted((points[index] for index in indices), key=lambda value: value.z)
+            bottom = sum(levels[:5], Vector()) / 5
+            top = sum(levels[5:], Vector()) / 5
+            height = top.z - bottom.z
+            if (max(abs(point.z - bottom.z) for point in levels[:5]) * units <= .004
+                    and max(abs(point.z - top.z) for point in levels[5:]) * units <= .004
+                    and .5 <= height * units <= 12):
+                lean = (top.xy - bottom.xy) / height
+                if lean.length <= .2:
+                    footing = tuple(bottom.lerp(point, .5) for point in levels[:5])
+                    stems.append(_Stem(indices, bottom, height / .88, lean, footing))
+                    continue
+        if issues is not None:
+            base = min((points[index] for index in indices), key=lambda point: point.z)
+            issues.append(Issue('unrecognized_stem', base))
     return stems, len(islands)
 
 
@@ -233,32 +247,87 @@ def _surfaces(context, explicit_ground, exclusions):
     return soil, water
 
 
-def _hits(surfaces, point, units, *, from_below=False):
-    sign = -1 if from_below else 1
-    start = point + sign * _Z * (_MAX_SHIFT_M / units)
+def _hits(surfaces, point, units, *, depth_m=_MAX_SHIFT_M, rise_m=_MAX_SHIFT_M, layers=False):
+    start = point + _Z * (rise_m / units)
+    distance = (rise_m + depth_m) / units
     for obj, matrix, inverse, down, low, high in surfaces:
         if not (low[0] <= point.x <= high[0] and low[1] <= point.y <= high[1]):
             continue
-        hit, local, normal, _ = obj.ray_cast(inverse @ start, sign * down.normalized(),
-                                             distance=(2 * _MAX_SHIFT_M / units) * down.length)
-        if hit:
-            yield (matrix @ local).z, (inverse.to_3x3().transposed() @ normal).normalized().z
+        origin = inverse @ start
+        direction = down.normalized()
+        remaining = distance * down.length
+        step = .0005 * down.length / units
+        transform_normal = inverse.to_3x3().transposed()
+        tops = 0
+        for _ in range(12 if layers else 1):
+            hit, local, normal, _ = obj.ray_cast(origin, direction, distance=remaining)
+            if not hit:
+                break
+            normal_z = (transform_normal @ normal).normalized().z
+            yield (matrix @ local).z, normal_z
+            if normal_z > .008:
+                tops += 1
+                if tops == 2:
+                    break
+            remaining -= (local - origin).length + step
+            if remaining <= 0:
+                break
+            origin = local + direction * step
 
 
-def _terrain_height(soil, water, base, units):
-    heights = tuple(_hits(soil, base, units))
+def _terrain_height(soil, water, base, units, *, depth_m=_MAX_SHIFT_M, rise_m=_MAX_SHIFT_M):
+    # Classify any soil faces before choosing a contact. A closed surface can
+    # have a bottom face below a valid top, while an underside above the first
+    # usable top signals an overhang that a falling object could intersect.
+    hits = tuple(_hits(soil, base, units, depth_m=depth_m, rise_m=rise_m, layers=True))
+    heights = [(z, normal) for z, normal in hits if normal > .008]
+    undersides = [z for z, normal in hits if normal < -.008]
     if not heights:
-        return None, 'no_ground'
+        return None, 'overhang' if any(z < base.z for z in undersides) else 'no_ground'
     height, normal_z = max(heights)
-    # A closed terrain mesh can have a downward-facing bottom. Only
-    # upward-facing surfaces count as competing places to stand.
-    lower_tops = ((z, normal) for z, normal in _hits(soil, base, units, from_below=True) if normal > 0)
-    lowest = min(z for z, _ in chain(heights, lower_tops))
-    if (height - lowest) * units > .08:
+    if (height - min(z for z, _ in heights)) * units > .08:
         return None, 'ambiguous_ground'
-    if any(z > height + .02 / units for z, _ in _hits(water, base, units)):
+    if any(height + .035 / units < ceiling < base.z for ceiling in undersides):
+        return None, 'overhang'
+    if any(z > height + .02 / units for z, _ in _hits(water, base, units, depth_m=depth_m,
+                                                      rise_m=max(_MAX_SHIFT_M, rise_m))):
         return None, 'submerged'
     return height, 'steep' if normal_z < .32 else ''
+
+
+def _root_height(soil, water, point, units, depth_m, rise_m):
+    height, reason = _terrain_height(soil, water, point, units, rise_m=rise_m)
+    if reason == 'no_ground' and depth_m > _MAX_SHIFT_M:
+        return _terrain_height(soil, water, point, units, depth_m=depth_m, rise_m=rise_m)
+    return height, reason
+
+
+def _verified_footing(stem, soil_z, soil, water, units, depth_m, rise_m, *, steep=False):
+    """Seat the inner cap on continuous ground and leave uncertain roots visible."""
+    hits = [_root_height(soil, water, point, units, depth_m, rise_m) for point in stem.footing]
+    for unsafe in ('submerged', 'ambiguous_ground', 'overhang'):
+        if any(reason == unsafe for _, reason in hits):
+            return None, unsafe
+    if any(z is None for z, _ in hits):
+        return None, 'uneven_ground'
+    heights = [soil_z, *(z for z, _ in hits)]
+    spread = (max(heights) - min(heights)) * units
+    if spread > .40:
+        return None, 'uneven_ground'
+    current = stem.base.z
+    # A tree already on the slope needs support at its core, not one high corner.
+    contacts = sum(-.025 <= (z - current) * units <= .43 for z in heights)
+    if contacts >= 4 and -.025 <= (soil_z - current) * units <= .35:
+        return current, ''
+    # Seat the whole, already matched tree without deeply embedding its uphill
+    # side or moving it sideways. Only an even footprint can lift a buried stem.
+    target = min(soil_z - _ROOT_EMBED_M / units, min(heights) - .035 / units)
+    if (max(heights) - target) * units > .43 or (soil_z - target) * units > .35:
+        return None, 'uneven_ground'
+    shift = (target - current) * units
+    if abs(shift) <= .025 or (shift > 0 and (steep or spread > .15)):
+        return None, 'uneven_ground'
+    return target, ''
 
 
 def _mesh_signature(obj):
@@ -284,16 +353,18 @@ def plan(context, obj, *, ground=None):
     explicit = (ground,) if isinstance(ground, bpy.types.Object) else tuple(ground) if ground is not None else None
     soil, water = _surfaces(context, explicit, set(family.values()))
     trunk = family[5]
-    stems, island_count = _stems(trunk, units)
-    if not stems:
+    issues = []
+    stems, island_count = _stems(trunk, units, issues if batch == 5 else None)
+    if not stems and batch != 5:
         raise ValueError('No recognizable separate stems were found in this scatter batch.')
-    matches, ambiguous = _crown_matches(family, stems, units)
+    matches, ambiguous = _crown_matches(family, stems, units) if stems else ((), set())
 
     items = []
     total = island_count - len(stems) if batch == 5 else 0
-    reasons = Counter()
-    if total:
-        reasons['unrecognized_stem'] = total
+    depth_m = EXPLICIT_DOWNWARD_REACH_M if explicit is not None else _MAX_SHIFT_M
+    lift_m = EXPLICIT_UPWARD_REACH_M if explicit is not None else _MAX_SHIFT_M
+    # Read soil above a buried root, but cap any upward displacement separately.
+    rise_m = _PLANTED_SUPPORT_RISE_M if explicit is not None else _MAX_SHIFT_M
     already, willow = 0, 0
     for index, (stem, crowns) in enumerate(zip(stems, matches)):
         if batch != 5 and batch not in crowns:
@@ -303,28 +374,30 @@ def plan(context, obj, *, ground=None):
             willow += 1
             continue
         if len(crowns) != 1 or index in ambiguous:
-            reasons['unmatched_crown'] += 1
+            issues.append(Issue('unmatched_crown', stem.base))
             continue
         kind, rings = next(iter(crowns.items()))
         if len(rings) != 3:
-            reasons['unmatched_crown'] += 1
+            issues.append(Issue('unmatched_crown', stem.base))
             continue
         bases = [_ring_base(ring, stem, rim, tip, units) for ring, (rim, tip) in
                  zip(sorted(rings, key=lambda ring: ring.tip), _CROWN_LEVELS)]
         if any(base is None for base in bases) or (max(bases) - min(bases)) * units > .035:
-            reasons['unmatched_crown'] += 1
+            issues.append(Issue('unmatched_crown', stem.base))
             continue
         crown_base = sum(bases) / 3
-        soil_z, reason = _terrain_height(soil, water, stem.base, units)
+        soil_z, reason = _root_height(soil, water, stem.base, units, depth_m, rise_m)
         if soil_z is None:
-            reasons[reason] += 1
+            issues.append(Issue(reason, stem.base))
             continue
-        foot_depth = (soil_z - stem.base.z) * units
-        new_z = (stem.base.z if -.025 <= foot_depth <= .35
-                 else soil_z - _ROOT_EMBED_M / units)
+        new_z, footing_issue = _verified_footing(stem, soil_z, soil, water, units, depth_m, rise_m,
+                                                steep=(reason == 'steep'))
+        if new_z is None:
+            issues.append(Issue(reason if footing_issue == 'uneven_ground' and reason else footing_issue, stem.base))
+            continue
         stem_delta, crown_delta = new_z - stem.base.z, new_z - crown_base
-        if max(abs(stem_delta), abs(crown_delta)) * units > _MAX_SHIFT_M:
-            reasons['excess_shift'] += 1
+        if not all(-depth_m <= delta * units <= lift_m for delta in (stem_delta, crown_delta)):
+            issues.append(Issue('excess_shift', stem.base))
             continue
         moves = tuple(move for move in (
             MeshMove(trunk, stem.indices, stem_delta),
@@ -333,20 +406,18 @@ def plan(context, obj, *, ground=None):
         if not moves:
             already += 1
             continue
-        if reason:
-            reasons[reason] += 1
-            continue
         base = stem.base.copy()
         if moves[0].source != trunk:
             base.z = crown_base
         items.append(TreeMove(moves, base, Vector((base.x, base.y, new_z))))
 
-    skip_reasons = tuple(sorted(reasons.items()))
-    skipped = sum(reasons.values())
+    skip_reasons = tuple(sorted(Counter(issue.reason for issue in issues).items()))
+    skipped = len(issues)
     signature = (tuple(_mesh_signature(family[index]) for index in range(6)),
                  tuple(tuple((move.source.as_pointer(), move.indices, round(move.delta_z, 6)) for move in item.moves)
-                       for item in items), total, already, skip_reasons, willow)
-    return Plan(obj, explicit, tuple(items), total, already, skipped, willow, skip_reasons, signature)
+                       for item in items), total, already, skip_reasons, willow,
+                 tuple((issue.reason, tuple(round(value, 6) for value in issue.base)) for issue in issues))
+    return Plan(obj, explicit, tuple(items), total, already, skipped, willow, skip_reasons, signature, tuple(issues))
 
 
 def apply(context, proposed):

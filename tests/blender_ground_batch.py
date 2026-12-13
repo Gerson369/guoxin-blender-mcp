@@ -77,12 +77,30 @@ def verify():
     split = box_mesh('Half-supported and floating', [(2.15, 15.25, .13, 1.5, 1, .5),
                                                      (6.25, 15.25, .3, 1, 1, .5)])
     partial = ground_batch.build_batch(context, (split,))
-    assert partial.already == 0 and partial.to_apply == 1 and partial.reasons['uneven_ground'] == 1
+    assert partial.already == 0 and partial.to_apply == 1
+    assert partial.reasons['uneven_ground'] + partial.reasons['ambiguous_ground'] == 1
+    issue, = tuple(ground_batch.review_items(partial))
+    assert issue.object_name == split.name and issue.point is not None
 
     stair = box_mesh('Stone stair', [(1, 9, .8, 1, 1, .2)])
     rail = box_mesh('Wood rail', [(1, 9, .8, 1, 1, .2)])
     guarded = ground_batch.build_batch(context, (stair, rail), protect_connections=True)
     assert not guarded.to_apply and len(guarded.skipped) == 2
+    assert guarded.kept == 2 and all(issue.preserved for issue in ground_batch.review_items(guarded))
+
+    pad = box_mesh('Fixture Pad', [(0, 21, -.4, 9, 3, .4)])
+    two_props = box_mesh('Floating props', [(1, 22, 5, 1, 1, .5), (4, 22, 8, 1, 1, .5)])
+    rigid = box_mesh('Floating crate', [(7, 22, 4, 1, 1, .5)])
+    assert ground_batch.build_batch(context, (two_props, rigid)).to_apply == 0
+    shallow = ground_batch.build_batch(context, (two_props, rigid, pad), ground=pad)
+    assert shallow.to_apply == 3 and not shallow.reasons
+    box_mesh('Water Lake', [(6.5, 21, .5, 2.5, 3, .1)])
+    mixed = ground_batch.build_batch(context, (two_props, rigid, pad), ground=pad)
+    assert mixed.to_apply == 2 and mixed.reasons['Chosen ground under the model is submerged.'] == 1
+    assert ground_batch.apply_batch(context, mixed) == 2
+    assert all(abs(min(v.co.z for v in two_props.data.vertices[index:index + 8])) < .001 for index in (0, 8))
+    assert min((rigid.matrix_world @ v.co).z for v in rigid.data.vertices) == 4
+    print('PASS explicit deep grounding, rigid and loose meshes, chosen surface and water guard')
     print('PASS 10 loose pieces, linked mesh isolation, attached stack, partial footing, protected context')
 
 

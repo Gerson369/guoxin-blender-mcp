@@ -545,7 +545,7 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
 
 
 def draw_actions(layout, context, *, in_panel=False):
-    from . import asset_batch, asset_check, asset_selection, route_check
+    from . import asset_batch, asset_check, asset_selection, ground_review, route_check
     root = asset_root(context.active_object)
     viewport = asset_viewport(context)
     isolate_label = tr('Restore Viewport' if viewport and viewport.spaces.active.local_view else 'Isolate Selection')
@@ -557,7 +557,7 @@ def draw_actions(layout, context, *, in_panel=False):
         layout.operator(BR_OT_OrganizeGameAsset.bl_idname, icon='OUTLINER_OB_EMPTY')
     layout.operator(BR_OT_RecenterGameAsset.bl_idname, text=tr('Set Center Cursor'), icon='PIVOT_BOUNDBOX')
     if not in_panel:
-        layout.operator('blendrelay.ground_asset', icon='SNAP_FACE')
+        layout.operator('blendrelay.ground_selected', text=tr('Smart Grounding'), icon='SNAP_FACE').choose_scope = True
     else:
         layout.operator(BR_OT_RecenterGameAsset.bl_idname, text=tr('Set Center Cursors for All Models'),
                         icon='OBJECT_DATA').all_models = True
@@ -569,9 +569,8 @@ def draw_actions(layout, context, *, in_panel=False):
     repair = layout.box()
     repair.label(text=tr('Inspection and Repair'))
     repair.operator(asset_check.BR_OT_CheckGameAsset.bl_idname, icon='VIEWZOOM')
-    repair.operator('blendrelay.ground_asset', icon='SNAP_FACE')
-    repair.operator('blendrelay.ground_selected', text=tr('Ground All Visible Assets'),
-                    icon='SNAP_FACE').all_models = True
+    repair.operator('blendrelay.ground_selected', text=tr('Smart Grounding'), icon='SNAP_FACE').choose_scope = True
+    ground_review.draw(repair, context)
     repair.operator('blendrelay.repair_road_seam', icon='LINKED')
     route_check.draw(repair, context)
     asset_check.draw_latest(repair, context)

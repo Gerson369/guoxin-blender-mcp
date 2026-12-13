@@ -209,17 +209,19 @@ def _floor_selection(context, explicit_ground, excluded):
                  if obj not in excluded and is_ground_surface(obj))
 
 
-def _change(coords, unit, soil, water, units):
+def _change(coords, unit, soil, water, units, *, explicit=False):
     samples = _foot_samples(coords, unit, units)
     if not samples:
         return 0, 'no_footing'
-    hits = [scatter_ground._terrain_height(soil, water, point, units) for point in samples]
+    depth = scatter_ground.EXPLICIT_DOWNWARD_REACH_M if explicit else scatter_ground._MAX_SHIFT_M
+    rise = scatter_ground.EXPLICIT_UPWARD_REACH_M if explicit else scatter_ground._MAX_SHIFT_M
+    hits = [scatter_ground._terrain_height(soil, water, point, units, depth_m=depth, rise_m=rise) for point in samples]
     # Terrain ambiguities, water and steep ramps are kept for manual review.
     differences = [(z - point.z, reason) for point, (z, reason) in zip(samples, hits) if z is not None]
     if len(differences) < max(1, len(samples) * .70):
         missing = Counter(reason for z, reason in hits if z is None)
         return 0, missing.most_common(1)[0][0] if missing else 'no_ground'
-    for rejected in ('submerged', 'ambiguous_ground'):
+    for rejected in ('submerged', 'ambiguous_ground', 'overhang'):
         if any(reason == rejected for _, reason in hits):
             return 0, rejected
     heights = [height for height, _ in differences]
@@ -232,7 +234,7 @@ def _change(coords, unit, soil, water, units):
         return (0, '') if contact >= len(samples) * .8 else (0, 'uneven_ground')
     if any(reason == 'steep' for _, reason in differences):
         return 0, 'steep'
-    if abs(delta) * units > scatter_ground._MAX_SHIFT_M:
+    if not -depth <= delta * units <= rise:
         return 0, 'excess_shift'
     return delta, ''
 
@@ -287,7 +289,7 @@ def plan(context, obj, *, ground=None, excluded=(), update=True):
         elif not soil:
             delta, reason = 0, 'no_ground'
         else:
-            delta, reason = _change(coords, unit, soil, water, units)
+            delta, reason = _change(coords, unit, soil, water, units, explicit=explicit is not None)
         if reason:
             issues.append(Issue(unit.indices, reason, base))
         elif delta:
