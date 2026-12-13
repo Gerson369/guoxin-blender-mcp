@@ -99,14 +99,15 @@ def fit_inside(part_, footprint, margin):
                for i in (0, 1))
 
 
-def infer(context, seed_object):
-    if not eligible(seed_object):
+def infer(context, seed_object, *, related=()):
+    related = set(related)
+    if seed_object not in related and not eligible(seed_object):
         raise ValueError('Select a loose, editable mesh in Object Mode.')
     seed = part(seed_object)
     view = context.view_layer
     # Selection-based discovery admits other visible objects from the same view layer.
     parts = [part(obj) for obj in view.objects
-             if obj != seed_object and eligible(obj) and obj.visible_get(view_layer=view)
+             if obj != seed_object and (obj in related or (eligible(obj) and obj.visible_get(view_layer=view)))
              and not OUTSIDE.search(obj.name.replace('_', ' '))]
     peers = [p for p in parts if seed.role and seed.family and p.family.casefold() == seed.family.casefold()
              and p.role and xy_overlap(seed, p)]
@@ -178,6 +179,9 @@ def organize(context, plan, approved):
         root[ROOT_KEY] = True
         root[MEMBERS_KEY] = json.dumps([p.object.name for p in members], ensure_ascii=False)
         root['blendrelay_asset_pivot_source'] = foundation.object.name if foundation else 'Bounds'
+        if foundation:
+            root['blendrelay_asset_pivot_in_foundation'] = list(
+                foundation.object.matrix_world.inverted_safe() @ root.location)
         context.view_layer.update()
         inverse = root.matrix_world.inverted()
         for member in members:
@@ -367,11 +371,14 @@ class BR_OT_UnpackGameAsset(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def draw_actions(layout, context):
+def draw_actions(layout, context, *, in_panel=False):
+    from . import asset_check
     root = asset_root(context.active_object)
     layout.operator(BR_OT_OrganizeGameAsset.bl_idname,
                     text=tr('Select Whole Asset' if root else 'Organize as Game Asset'), icon='OUTLINER_OB_EMPTY')
     if root:
+        if in_panel:
+            layout.operator(asset_check.BR_OT_CheckGameAsset.bl_idname, text=tr('Check Game Asset'), icon='VIEWZOOM')
         layout.operator(BR_OT_UnpackGameAsset.bl_idname, text=tr('Undo Asset Organization'), icon='LOOP_BACK')
 
 
@@ -392,7 +399,9 @@ class BR_PT_GameAsset(bpy.types.Panel):
 
     def draw(self, context):
         self.layout.operator_context = 'INVOKE_DEFAULT'
-        draw_actions(self.layout, context)
+        from . import asset_check
+        draw_actions(self.layout, context, in_panel=True)
+        asset_check.draw_latest(self.layout, context)
 
 
 CLASSES = (BR_PG_AssetReview, BR_OT_OrganizeGameAsset, BR_OT_UnpackGameAsset, BR_PT_GameAsset)

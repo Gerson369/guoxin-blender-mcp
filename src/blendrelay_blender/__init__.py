@@ -13,18 +13,20 @@ bl_info = {
 }
 
 def register():
-    from . import bridge_ui as ui, game_assets, localization
+    from . import asset_check, bridge_ui as ui, game_assets, localization
     localization.register()
     try:
         ui.register()
         game_assets.register()
+        asset_check.register()
     except Exception:
         localization.unregister()
         raise
 
 def unregister():
-    from . import bridge_ui as ui, game_assets, localization
+    from . import asset_check, bridge_ui as ui, game_assets, localization
     try:
+        asset_check.unregister()
         game_assets.unregister()
         ui.unregister()
     finally:
