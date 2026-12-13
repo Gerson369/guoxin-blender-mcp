@@ -537,4 +537,8 @@ MESSAGES.update({
     "Locate Asset Issue": "定位问题零件",
     "Select the reported object and frame it in the 3D viewport": "选中报告对象并在 3D 视口中定位",
     "The reported object is hidden or no longer in this view. Run the check again.": "报告对象已隐藏或离开当前视图，请重新体检。",
+    "Organize Origins": "一键整理中心点",
+    "Centre whole assets at their foundations and loose meshes at their geometry": "把整栋资产原点放到地基中心，把普通散件原点放到自身中心",
+    "No safe origin could be inferred for the selection.": "所选对象暂无可自动整理的中心点。请确认资产地基或选择普通网格。",
+    "Origins adjusted: {changed} · Already centred: {centred} · Skipped: {skipped}": "已整理 {changed} 个 · 已居中 {centred} 个 · 跳过 {skipped} 个",
 })

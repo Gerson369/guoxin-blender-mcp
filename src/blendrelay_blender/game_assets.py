@@ -8,7 +8,7 @@ import re
 import bpy
 import gpu
 from gpu_extras.batch import batch_for_shader
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 from .localization import tr
 
@@ -153,6 +153,44 @@ def pivot_location(members, foundation):
     return Vector(((low[0] + high[0]) * .5, (low[1] + high[1]) * .5, low[2]))
 
 
+def foundation_center(foundation, frame):
+    """Bottom centre of the foundation measured in the asset's axes."""
+    local = frame.inverted_safe() @ foundation.object.matrix_world
+    corners = [local @ Vector(corner) for corner in foundation.object.bound_box]
+    low = Vector(min(vertex[i] for vertex in corners) for i in range(3))
+    high = Vector(max(vertex[i] for vertex in corners) for i in range(3))
+    center = Vector(((low.x + high.x) * .5, (low.y + high.y) * .5, low.z))
+    return frame @ center
+
+
+def find_foundation(root, members):
+    source = root.get('blendrelay_asset_pivot_source', '')
+    named = next((obj for obj in members if obj.name == source), None)
+    if named:
+        return part(named)
+    possible = [part(obj) for obj in members if part_name(obj.name)[1] == 'foundation']
+    return possible[0] if len(possible) == 1 else None
+
+
+def move_root_origin(root, point, view_layer):
+    """Move an assembly's origin while keeping all child transforms in place."""
+    previous = root.matrix_world.copy()
+    root.location += point - previous.translation
+    view_layer.update()
+    compensation = root.matrix_world.inverted() @ previous
+    for child in root.children:
+        child.matrix_parent_inverse = compensation @ child.matrix_parent_inverse
+
+
+def move_mesh_origin(obj, center):
+    """Rebase one mesh without changing its appearance or other users of its data."""
+    if obj.data.users > 1 or obj.data.library:
+        obj.data = obj.data.copy()
+    obj.data.transform(Matrix.Translation(-center), shape_keys=True)
+    obj.data.update()
+    obj.location += obj.matrix_world.to_3x3() @ center
+
+
 def select_object(context, obj):
     for selected in context.selected_objects:
         selected.select_set(False)
@@ -179,10 +217,10 @@ def organize(context, plan, approved):
         root[ROOT_KEY] = True
         root[MEMBERS_KEY] = json.dumps([p.object.name for p in members], ensure_ascii=False)
         root['blendrelay_asset_pivot_source'] = foundation.object.name if foundation else 'Bounds'
-        if foundation:
-            root['blendrelay_asset_pivot_in_foundation'] = list(
-                foundation.object.matrix_world.inverted_safe() @ root.location)
         context.view_layer.update()
+        if foundation:
+            root.location = foundation_center(foundation, root.matrix_world)
+            context.view_layer.update()
         inverse = root.matrix_world.inverted()
         for member in members:
             member.object.parent = root
@@ -371,11 +409,70 @@ class BR_OT_UnpackGameAsset(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class BR_OT_RecenterGameAsset(bpy.types.Operator):
+    bl_idname = 'blendrelay.recenter_game_asset'
+    bl_label = 'Organize Origins'
+    bl_description = 'Centre whole assets at their foundations and loose meshes at their geometry'
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and bool(context.selected_objects)
+
+    def execute(self, context):
+        from . import asset_check
+
+        view = context.view_layer
+        view.update()
+        objects = dict.fromkeys(asset_root(obj) or obj for obj in context.selected_objects)
+        roots, changed, centered, skipped = [], 0, 0, 0
+        for obj in objects:
+            if obj.get(ROOT_KEY):
+                if (obj.parent or obj.constraints or obj.animation_data or obj.library or obj.override_library
+                        or abs(obj.matrix_world.to_3x3().determinant()) < 1e-12):
+                    skipped += 1
+                    continue
+                members = (child for child in obj.children_recursive if child.type == 'MESH')
+                foundation = find_foundation(obj, tuple(members))
+                if not foundation:
+                    skipped += 1
+                    continue
+                point = foundation_center(foundation, obj.matrix_world)
+                roots.append(obj)
+                if (point - obj.matrix_world.translation).length <= 1e-5:
+                    centered += 1
+                    continue
+                move_root_origin(obj, point, view)
+            else:
+                if (not eligible(obj) or obj.modifiers or obj.children
+                        or part_name(obj.name)[1] == 'movable'):
+                    skipped += 1
+                    continue
+                corners = [Vector(corner) for corner in obj.bound_box]
+                center = sum(corners, Vector()) / len(corners)
+                if center.length <= 1e-5:
+                    centered += 1
+                    continue
+                move_mesh_origin(obj, center)
+            changed += 1
+
+        if not changed and not centered:
+            self.report({'WARNING'}, tr('No safe origin could be inferred for the selection.'))
+            return {'CANCELLED'}
+        view.update()
+        asset_check.refresh_report(context, roots)
+        message = tr('Origins adjusted: {changed} · Already centred: {centred} · Skipped: {skipped}',
+                     changed=changed, centred=centered, skipped=skipped)
+        self.report({'INFO' if not skipped else 'WARNING'}, message)
+        return {'FINISHED'}
+
+
 def draw_actions(layout, context, *, in_panel=False):
     from . import asset_check
     root = asset_root(context.active_object)
     layout.operator(BR_OT_OrganizeGameAsset.bl_idname,
                     text=tr('Select Whole Asset' if root else 'Organize as Game Asset'), icon='OUTLINER_OB_EMPTY')
+    layout.operator(BR_OT_RecenterGameAsset.bl_idname, text=tr('Organize Origins'), icon='PIVOT_BOUNDBOX')
     if root:
         if in_panel:
             layout.operator(asset_check.BR_OT_CheckGameAsset.bl_idname, text=tr('Check Game Asset'), icon='VIEWZOOM')
@@ -404,7 +501,7 @@ class BR_PT_GameAsset(bpy.types.Panel):
         asset_check.draw_latest(self.layout, context)
 
 
-CLASSES = (BR_PG_AssetReview, BR_OT_OrganizeGameAsset, BR_OT_UnpackGameAsset, BR_PT_GameAsset)
+CLASSES = (BR_PG_AssetReview, BR_OT_OrganizeGameAsset, BR_OT_UnpackGameAsset, BR_OT_RecenterGameAsset, BR_PT_GameAsset)
 
 
 def register():

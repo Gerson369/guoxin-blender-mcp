@@ -52,15 +52,6 @@ def family_plan(context, root, members):
     return assets.infer(context, seed, related=members)
 
 
-def find_foundation(root, members):
-    source = root.get('blendrelay_asset_pivot_source', '')
-    named = next((obj for obj in members if obj.name == source), None)
-    if named:
-        return assets.part(named)
-    possible = [assets.part(obj) for obj in members if assets.part_name(obj.name)[1] == 'foundation']
-    return possible[0] if len(possible) == 1 else None
-
-
 def underside_samples(obj, depsgraph, metres_per_unit):
     evaluated = obj.evaluated_get(depsgraph)
     matrix = evaluated.matrix_world
@@ -184,23 +175,11 @@ def inspect(context, root):
                 if STAIR.search(obj.name.replace('_', ' ')):
                     stairs.add(obj)
 
-    foundation = find_foundation(root, members)
+    foundation = assets.find_foundation(root, members)
     if foundation is None:
         record.issues.append(Issue(root.name, tr('Foundation is unclear; the pivot was not verified'), review=True))
     else:
-        reference = root.get('blendrelay_asset_pivot_in_foundation')
-        if reference is not None:
-            expected = foundation.object.matrix_world @ Vector(reference)
-        else:
-            # Older roots predate the stored reference. Measure in the asset's
-            # orientation so rotating the whole assembly does not move its test point.
-            inverse = root.matrix_world.inverted_safe()
-            corners = [inverse @ foundation.object.matrix_world @ Vector(corner)
-                       for corner in foundation.object.bound_box]
-            low = Vector(min(vertex[i] for vertex in corners) for i in range(3))
-            high = Vector(max(vertex[i] for vertex in corners) for i in range(3))
-            center = Vector(((low.x + high.x) * .5, (low.y + high.y) * .5, low.z))
-            expected = root.matrix_world @ center
+        expected = assets.foundation_center(foundation, root.matrix_world)
         offset = root.matrix_world.translation - expected
         record.pivot_offset_m = offset.length * units
         if record.pivot_offset_m > PIVOT_TOLERANCE_M:
@@ -243,6 +222,17 @@ def draw_report(layout, report):
 def draw_latest(layout, context):
     if report := _reports.get(context.scene.as_pointer()):
         draw_report(layout.box(), report)
+
+
+def refresh_report(context, roots):
+    scene_key = context.scene.as_pointer()
+    report = _reports.get(scene_key)
+    if report:
+        root = next((obj for obj in roots if obj.name == report.root), None)
+        if root:
+            _reports[scene_key] = inspect(context, root)
+            if context.area:
+                context.area.tag_redraw()
 
 
 class BR_OT_CheckGameAsset(bpy.types.Operator):
