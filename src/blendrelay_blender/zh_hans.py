@@ -494,5 +494,6 @@ MESSAGES.update({
 
 MESSAGES.update({
     "Copy feedback": "复制回复",
+    "Copy message": "复制消息",
     "Copy selection": "复制选中的文字",
 })

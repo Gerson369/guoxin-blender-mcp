@@ -890,8 +890,12 @@ def _draw_eye(x, mid, s, color):
 def _block_height(block, width, s):
     kind = block['type']
     if kind == 'user':
-        lines = _cached(block['item'], ('user', round(width), round(s, 3)),
-                        lambda: _wrap(block['item']['text'], min(width * .84, width - 36 * s) - 28 * s, 13 * s))
+        item = block['item']
+        text = item['text'].replace('\t', '    ')
+        wrap_width = max(8, min(width * .84, width - 36 * s) - 28 * s)
+        lines = _cached(item, ('user', round(width), round(s, 3)),
+                        lambda: [(line.start, text[line.start:line.end].rstrip(' '))
+                                 for line in wrap_lines(text, wrap_width, lambda value: _measure(value, 13 * s))])
         pictures = (USER_PICTURE + 8) * s if block['item'].get('images') else 0
         return len(lines) * 20 * s + 18 * s + pictures
     if kind == 'images':
@@ -919,9 +923,9 @@ def _status_lines(item, width, s):
     return _cached(item, ('status', round(width), round(s, 3)), lambda: _wrap(tr_template(item['text']), width, 11.5 * s))
 
 
-def _selection_offsets(reply_key, row_start, text):
+def _selection_offsets(message_key, row_start, text):
     selected = STATE['text_selection']
-    if not selected or selected['key'] != reply_key:
+    if not selected or selected['key'] != message_key:
         return None
     low, high = sorted((selected['start'], selected['end']))
     left = max(row_start, low) - row_start
@@ -929,13 +933,13 @@ def _selection_offsets(reply_key, row_start, text):
     return (left, right) if right > left else None
 
 
-def _reply_under_pointer(bounds, rx, ry):
-    return next((reply for reply in bounds.get('replies', ())
-                 if reply['left'] <= rx <= reply['right'] and reply['low'] <= ry <= reply['high']), None)
+def _message_under_pointer(bounds, rx, ry):
+    return next((message for message in bounds.get('selectable_messages', ())
+                 if message['left'] <= rx <= message['right'] and message['low'] <= ry <= message['high']), None)
 
 
-def _reply_offset(reply, rx, ry):
-    line = min(reply['lines'], key=lambda item: abs(item[0] - ry))
+def _message_offset(message, rx, ry):
+    line = min(message['lines'], key=lambda item: abs(item[0] - ry))
     _, left, size, offset, text = line
     relative = rx - left
     if relative <= 0:
@@ -951,12 +955,19 @@ def _reply_offset(reply, rx, ry):
     return offset + low
 
 
-def _selected_feedback():
+def _selected_message_text():
     selected = STATE['text_selection']
     if selected:
         low, high = sorted((selected['start'], selected['end']))
         return selected['text'][low:high]
     return ''
+
+
+def _draw_message_selection(key, offset, text, x, top, height, size, scale):
+    selection = _selection_offsets(key, offset, text)
+    if selection:
+        left, right = (_measure(text[:i], size) for i in selection)
+        _box(x + left, top - height, right - left, height, 2 * scale, _alpha(ACCENT, .30))
 
 
 def _draw_block(block, x, top, width, s, bounds):
@@ -973,13 +984,26 @@ def _draw_block(block, x, top, width, s, bounds):
                 _draw_tile(bounds, f'img:{id(item)}:{index}', pictures, index, start + tx, top - tall, tile_w, tall,
                            s, 10 * s, clip=True, more=hidden if index == tiles[-1][0] else 0)
             top -= tall + 8 * s
-        lines = item['_cache'][('user', round(width), round(s, 3))]
-        bubble_w = max(_measure(line, 13 * s) for line in lines) + 28 * s
-        bubble_h = len(lines) * 20 * s + 18 * s
+        rows = item['_cache'][('user', round(width), round(s, 3))]
+        size = 13 * s
+        height = 20 * s
+        bubble_w = max(_measure(text, size) for _, text in rows) + 28 * s
+        bubble_h = len(rows) * height + 18 * s
         bx = x + width - bubble_w
+        left = bx + 14 * s
+        key = id(item)
         _box(bx, top - bubble_h, bubble_w, bubble_h, 14 * s, BUBBLE)
-        for index, line in enumerate(lines):
-            _text(line, bx + 14 * s, _baseline(top - 9 * s - index * 20 * s, 20 * s, 13 * s), 13 * s, TEXT)
+        lines = []
+        for index, (offset, text) in enumerate(rows):
+            y = top - 9 * s - index * height
+            lines.append((y - height / 2, left, size, offset, text))
+            _draw_message_selection(key, offset, text, left, y, height, size, s)
+            _text(text, left, _baseline(y, height, size), size, TEXT)
+        if item['text']:
+            bounds.setdefault('selectable_messages', []).append(dict(
+                key=key, low=top - bubble_h, high=top, left=bx, right=bx + bubble_w,
+                lines=lines, text=item['text'].replace('\t', '    '), original=item['text'], user=True,
+            ))
     elif kind == 'text':
         item = block['item']
         rows = _answer_rows(item, width, s)
@@ -1005,10 +1029,7 @@ def _draw_block(block, x, top, width, s, bounds):
                 size = {'heading': 14, 'code': 12, 'text': 13}[style] * s
                 left = x + indent
                 lines.append((y - height / 2, left, size, offset, text))
-                selection = _selection_offsets(reply_key, offset, text)
-                if selection:
-                    a, b = (_measure(text[:i], size) for i in selection)
-                    _box(left + a, y - height, b - a, height, 2 * s, _alpha(ACCENT, .30))
+                _draw_message_selection(reply_key, offset, text, left, y, height, size, s)
             offset += len(text) + 1
             if style == 'heading':
                 _text(text, x, _baseline(y - 4 * s, 21 * s, 14 * s), 14 * s, TEXT if note else WHITE)
@@ -1021,7 +1042,7 @@ def _draw_block(block, x, top, width, s, bounds):
                 _text(text, x + indent, _baseline(y, height, 13 * s), 13 * s, MUTED if note else TEXT)
             y -= height
         if lines:
-            bounds.setdefault('replies', []).append(dict(
+            bounds.setdefault('selectable_messages', []).append(dict(
                 key=reply_key, low=y, high=top, left=x, right=x + width, lines=lines,
                 text='\n'.join(row[0] for row in rows), original=item['text'],
             ))
@@ -2130,14 +2151,15 @@ class BR_OT_CopyFeedback(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def _feedback_menu(context, area, region, reply):
+def _message_copy_menu(context, area, region, message):
     selection = STATE['text_selection']
-    selected = _selected_feedback() if selection and selection['key'] == reply['key'] else ''
+    selected = _selected_message_text() if selection and selection['key'] == message['key'] else ''
 
     def draw(menu, _context):
         if selected:
             menu.layout.operator(BR_OT_CopyFeedback.bl_idname, text=tr('Copy selection')).text = selected
-        menu.layout.operator(BR_OT_CopyFeedback.bl_idname, text=tr('Copy feedback')).text = reply['original']
+        label = tr('Copy message') if message.get('user') else tr('Copy feedback')
+        menu.layout.operator(BR_OT_CopyFeedback.bl_idname, text=label).text = message['original']
 
     with context.temp_override(area=area, region=region):
         context.window_manager.popup_menu(draw)
@@ -2238,20 +2260,20 @@ def handle_event(context, event, area, region, rx, ry):
     over_conversation = inside(bounds.get('conv'))
     hit = next((key for key, rect in bounds.get('click', {}).items()
                 if inside(rect) and (key not in bounds.get('clip', ()) or over_conversation)), None)
-    reply = _reply_under_pointer(bounds, rx, ry) if over_conversation else None
+    message = _message_under_pointer(bounds, rx, ry) if over_conversation else None
     selection = STATE['text_selection']
     if selection and selection['region'] == region.as_pointer() and selection['dragging']:
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'LEFTMOUSE'}:
-            selected_reply = next((r for r in bounds.get('replies', ()) if r['key'] == selection['key']), None)
-            if selected_reply:
-                selection['end'] = _reply_offset(selected_reply, rx, ry)
+            selected_message = next((r for r in bounds.get('selectable_messages', ()) if r['key'] == selection['key']), None)
+            if selected_message:
+                selection['end'] = _message_offset(selected_message, rx, ry)
             if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
                 selection['dragging'] = False
             area.tag_redraw()
             return {'RUNNING_MODAL'}
 
     if (event.type == 'C' and event.value == 'PRESS' and not event.alt and (event.ctrl or event.oskey)):
-        text = _selected_feedback() or (reply['original'] if reply else '')
+        text = _selected_message_text() or (message['original'] if message else '')
         if text:
             context.window_manager.clipboard = text
             _flash(tr('Copied'))
@@ -2262,8 +2284,8 @@ def handle_event(context, event, area, region, rx, ry):
             paths, index = STATE['payload'][hit]
             _image_menu(context, area, region, paths[index])
             return {'RUNNING_MODAL'}
-        if reply and not hit:
-            _feedback_menu(context, area, region, reply)
+        if message and not hit:
+            _message_copy_menu(context, area, region, message)
             return {'RUNNING_MODAL'}
     over_bar = bool(bar) and not hit and over_conversation and inside(bar['rect'])
     if (hit or ('scrollbar' if over_bar else None)) != STATE['hover']:
@@ -2300,10 +2322,10 @@ def handle_event(context, event, area, region, rx, ry):
         return {'RUNNING_MODAL'}
 
     if event.type == 'LEFTMOUSE' and event.value in ('PRESS', 'DOUBLE_CLICK'):
-        if reply and not hit:
-            position = _reply_offset(reply, rx, ry)
-            STATE['text_selection'] = dict(key=reply['key'], region=region.as_pointer(),
-                                           start=position, end=position, text=reply['text'], dragging=True)
+        if message and not hit:
+            position = _message_offset(message, rx, ry)
+            STATE['text_selection'] = dict(key=message['key'], region=region.as_pointer(),
+                                           start=position, end=position, text=message['text'], dragging=True)
             STATE['pressed'] = None
             area.tag_redraw()
             return {'RUNNING_MODAL'}
