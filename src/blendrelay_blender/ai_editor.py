@@ -35,6 +35,7 @@ STATE = {
     'rewrite_job': None,
     'rewrite_originals': {},
     'rewrite_scroll': 0,
+    'text_selection': None,
     'followup_job': None,
     'followups': (),
     'pressed': None,     # the control the mouse button went down on
@@ -354,6 +355,7 @@ def _show_chat(key, folder, data):
     STATE['expanded'].clear()
     STATE['payload'].clear()
     STATE['lightbox'] = None
+    STATE['text_selection'] = None
     STATE['followup_job'] = None
     STATE['followups'] = ()
     tag_redraw()
@@ -496,19 +498,21 @@ def any_open(context=None):
 
 
 def captured(context):
-    """(area, region) of the chat whose scrollbar is being dragged, else None.
-
-    A held scrollbar keeps the mouse wherever it goes, as scrollbars do: the thumb sits
-    at the edge of the editor, and a drag leaves the editor easily.
-    """
+    """Keep a scrollbar or reply selection drag in its original region."""
     drag = STATE['scroll_drag']
+    selection = STATE['text_selection']
+    if not drag and selection and selection['dragging']:
+        drag = selection
     if not drag:
         return None
     for area in ai_areas(getattr(context, 'screen', None)):
         for region in area.regions:
             if region.type == 'WINDOW' and region.as_pointer() == drag['region']:
                 return area, region
-    STATE['scroll_drag'] = None  # The editor was closed while it was held.
+    if drag is selection:
+        selection['dragging'] = False
+    else:
+        STATE['scroll_drag'] = None
     return None
 
 
@@ -915,6 +919,46 @@ def _status_lines(item, width, s):
     return _cached(item, ('status', round(width), round(s, 3)), lambda: _wrap(tr_template(item['text']), width, 11.5 * s))
 
 
+def _selection_offsets(reply_key, row_start, text):
+    selected = STATE['text_selection']
+    if not selected or selected['key'] != reply_key:
+        return None
+    low, high = sorted((selected['start'], selected['end']))
+    left = max(row_start, low) - row_start
+    right = min(row_start + len(text), high) - row_start
+    return (left, right) if right > left else None
+
+
+def _reply_under_pointer(bounds, rx, ry):
+    return next((reply for reply in bounds.get('replies', ())
+                 if reply['left'] <= rx <= reply['right'] and reply['low'] <= ry <= reply['high']), None)
+
+
+def _reply_offset(reply, rx, ry):
+    line = min(reply['lines'], key=lambda item: abs(item[0] - ry))
+    _, left, size, offset, text = line
+    relative = rx - left
+    if relative <= 0:
+        return offset
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high) // 2
+        edge = (_measure(text[:middle], size) + _measure(text[:middle + 1], size)) / 2
+        if relative <= edge:
+            high = middle
+        else:
+            low = middle + 1
+    return offset + low
+
+
+def _selected_feedback():
+    selected = STATE['text_selection']
+    if selected:
+        low, high = sorted((selected['start'], selected['end']))
+        return selected['text'][low:high]
+    return ''
+
+
 def _draw_block(block, x, top, width, s, bounds):
     kind = block['type']
     if kind == 'user':
@@ -937,7 +981,11 @@ def _draw_block(block, x, top, width, s, bounds):
         for index, line in enumerate(lines):
             _text(line, bx + 14 * s, _baseline(top - 9 * s - index * 20 * s, 20 * s, 13 * s), 13 * s, TEXT)
     elif kind == 'text':
-        rows = _answer_rows(block['item'], width, s)
+        item = block['item']
+        rows = _answer_rows(item, width, s)
+        reply_key = id(item)
+        lines = []
+        offset = 0
         y = top
         code_top = None
         for index, (text, indent, style, marker) in enumerate(rows):
@@ -953,6 +1001,15 @@ def _draw_block(block, x, top, width, s, bounds):
             # A note along the way is quieter than the answer, at the same size so that
             # nothing moves when the agent goes on working after it.
             note = block.get('note')
+            if style != 'gap':
+                size = {'heading': 14, 'code': 12, 'text': 13}[style] * s
+                left = x + indent
+                lines.append((y - height / 2, left, size, offset, text))
+                selection = _selection_offsets(reply_key, offset, text)
+                if selection:
+                    a, b = (_measure(text[:i], size) for i in selection)
+                    _box(left + a, y - height, b - a, height, 2 * s, _alpha(ACCENT, .30))
+            offset += len(text) + 1
             if style == 'heading':
                 _text(text, x, _baseline(y - 4 * s, 21 * s, 14 * s), 14 * s, TEXT if note else WHITE)
             elif style == 'code':
@@ -963,6 +1020,11 @@ def _draw_block(block, x, top, width, s, bounds):
                     _text(marker, x + 2 * s, _baseline(y, height, 13 * s), 13 * s, FAINT if note else MUTED)
                 _text(text, x + indent, _baseline(y, height, 13 * s), 13 * s, MUTED if note else TEXT)
             y -= height
+        if lines:
+            bounds.setdefault('replies', []).append(dict(
+                key=reply_key, low=y, high=top, left=x, right=x + width, lines=lines,
+                text='\n'.join(row[0] for row in rows), original=item['text'],
+            ))
     elif kind == 'tools':
         items = block['items']
         opened = block['live'] or block['key'] in STATE['expanded']
@@ -1519,10 +1581,15 @@ def _draw_followups(bounds, scene, x, width, y, s, measure_only=False):
     return height
 
 
+def _composer_color():
+    color = bpy.context.preferences.themes[0].user_interface.wcol_text.inner
+    return (color[0], color[1], color[2], 1.0)
+
+
 def _draw_composer_options(bounds, scene, width, scale, agent):
     """The options band sits directly above the native prompt, outside the transcript."""
     height = 32 * scale
-    _box(0, 0, width, height, 0, SURFACE)
+    _box(0, 0, width, height, 0, _composer_color())
     x, y = 8 * scale, 3 * scale
     button = (x, y, 26 * scale, 26 * scale)
     hover = _click(bounds, 'attach', button)
@@ -1705,7 +1772,7 @@ def draw_editor():
     else:
         _draw_welcome(bounds, x, width, conv_bottom, conv_top, s, agent)
     _box(0, conv_top, region.width, header_h, 0, BG)
-    _box(0, 0, region.width, conv_bottom, 0, (0.137, 0.145, 0.160, 1.0))
+    _box(0, 0, region.width, conv_bottom, 0, _composer_color())
     _lines([(0, conv_bottom), (region.width, conv_bottom)], BORDER, 1.0)
 
     _draw_header(bounds, rw, rh, header_h, s, running, online)
@@ -2050,6 +2117,32 @@ def _setup_action(context, area, region, action):
         _flash(tr('Checking…'))
 
 
+class BR_OT_CopyFeedback(bpy.types.Operator):
+    bl_idname = 'blendrelay.copy_feedback'
+    bl_label = 'Copy feedback'
+    bl_options = {'INTERNAL'}
+
+    text: bpy.props.StringProperty(options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        context.window_manager.clipboard = self.text
+        _flash(tr('Copied'))
+        return {'FINISHED'}
+
+
+def _feedback_menu(context, area, region, reply):
+    selection = STATE['text_selection']
+    selected = _selected_feedback() if selection and selection['key'] == reply['key'] else ''
+
+    def draw(menu, _context):
+        if selected:
+            menu.layout.operator(BR_OT_CopyFeedback.bl_idname, text=tr('Copy selection')).text = selected
+        menu.layout.operator(BR_OT_CopyFeedback.bl_idname, text=tr('Copy feedback')).text = reply['original']
+
+    with context.temp_override(area=area, region=region):
+        context.window_manager.popup_menu(draw)
+
+
 class BR_OT_UseChatImage(bpy.types.Operator):
     bl_idname = 'blendrelay.use_chat_image'
     bl_label = 'Add image to draft'
@@ -2145,10 +2238,32 @@ def handle_event(context, event, area, region, rx, ry):
     over_conversation = inside(bounds.get('conv'))
     hit = next((key for key, rect in bounds.get('click', {}).items()
                 if inside(rect) and (key not in bounds.get('clip', ()) or over_conversation)), None)
-    if event.type == 'RIGHTMOUSE' and event.value == 'RELEASE' and hit:
-        if hit.startswith('img:'):
+    reply = _reply_under_pointer(bounds, rx, ry) if over_conversation else None
+    selection = STATE['text_selection']
+    if selection and selection['region'] == region.as_pointer() and selection['dragging']:
+        if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'LEFTMOUSE'}:
+            selected_reply = next((r for r in bounds.get('replies', ()) if r['key'] == selection['key']), None)
+            if selected_reply:
+                selection['end'] = _reply_offset(selected_reply, rx, ry)
+            if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
+                selection['dragging'] = False
+            area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+    if (event.type == 'C' and event.value == 'PRESS' and not event.alt and (event.ctrl or event.oskey)):
+        text = _selected_feedback() or (reply['original'] if reply else '')
+        if text:
+            context.window_manager.clipboard = text
+            _flash(tr('Copied'))
+            return {'RUNNING_MODAL'}
+
+    if event.type == 'RIGHTMOUSE' and event.value == 'RELEASE':
+        if hit and hit.startswith('img:'):
             paths, index = STATE['payload'][hit]
             _image_menu(context, area, region, paths[index])
+            return {'RUNNING_MODAL'}
+        if reply and not hit:
+            _feedback_menu(context, area, region, reply)
             return {'RUNNING_MODAL'}
     over_bar = bool(bar) and not hit and over_conversation and inside(bar['rect'])
     if (hit or ('scrollbar' if over_bar else None)) != STATE['hover']:
@@ -2185,6 +2300,14 @@ def handle_event(context, event, area, region, rx, ry):
         return {'RUNNING_MODAL'}
 
     if event.type == 'LEFTMOUSE' and event.value in ('PRESS', 'DOUBLE_CLICK'):
+        if reply and not hit:
+            position = _reply_offset(reply, rx, ry)
+            STATE['text_selection'] = dict(key=reply['key'], region=region.as_pointer(),
+                                           start=position, end=position, text=reply['text'], dragging=True)
+            STATE['pressed'] = None
+            area.tag_redraw()
+            return {'RUNNING_MODAL'}
+        STATE['text_selection'] = None
         if hit == 'dock_grip':
             if _running():
                 _flash(tr('Stop the task before moving the chat.'))
@@ -2342,9 +2465,9 @@ class BLENDRELAY_MT_header_more(bpy.types.Menu):
 def register():
     bpy.utils.register_class(BlendRelayAITree)
     panels = _panel_classes()
-    for cls in (*panels, BR_OT_UseChatImage, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more):
+    for cls in (*panels, BR_OT_CopyFeedback, BR_OT_UseChatImage, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more):
         bpy.utils.register_class(cls)
-    _classes[:] = [BR_OT_UseChatImage, BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
+    _classes[:] = [BR_OT_CopyFeedback, BR_OT_UseChatImage, BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
                    *reversed(panels), BlendRelayAITree]
     if STATE['handler'] is None:
         STATE['handler'] = bpy.types.SpaceNodeEditor.draw_handler_add(draw_editor, (), 'WINDOW', 'POST_PIXEL')
@@ -2369,6 +2492,7 @@ def unregister():
     STATE['areas'].clear()
     STATE['sidebars'].clear()
     STATE['lightbox'] = None
+    STATE['text_selection'] = None
     STATE['dock_drag'] = None
     STATE['rewrite_job'] = None
     STATE['rewrite_originals'].clear()

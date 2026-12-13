@@ -11,6 +11,7 @@ class BLENDRELAY_MT_capture(bpy.types.Menu):
 
     def draw(self, context):
         layout = self.layout
+        layout.operator_context = 'EXEC_DEFAULT'
         layout.operator('blendrelay.attach_viewport_screenshot', text=tr('Entire viewport'), icon='IMAGE_DATA')
         layout.operator('blendrelay.capture_viewport_region', text=tr('Select screenshot region'), icon='SELECT_SET')
 
@@ -19,6 +20,27 @@ class BR_OT_CaptureViewportRegion(bpy.types.Operator):
     bl_idname = 'blendrelay.capture_viewport_region'
     bl_label = 'Select screenshot region'
     bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        """Arm selection in the 3D viewport after the camera menu has closed."""
+        from . import bridge_ui
+        window, screen, scene = context.window, context.screen, context.scene
+        area, region = bridge_ui.viewport_for_attachment(context)
+        if not window or region is None:
+            self.report({'WARNING'}, tr('Open a 3D viewport to attach a screenshot.'))
+            return {'CANCELLED'}
+
+        def arm():
+            try:
+                if window.screen == screen and window.scene == scene and area in screen.areas.values():
+                    with bpy.context.temp_override(window=window, area=area, region=region):
+                        bpy.ops.blendrelay.capture_viewport_region('INVOKE_DEFAULT')
+            except (ReferenceError, RuntimeError):
+                pass
+            return None
+
+        bpy.app.timers.register(arm, first_interval=0)
+        return {'FINISHED'}
 
     def invoke(self, context, event):
         from . import bridge_ui

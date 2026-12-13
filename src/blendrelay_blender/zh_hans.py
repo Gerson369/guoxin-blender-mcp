@@ -490,3 +490,9 @@ MESSAGES.update({
     "Suggested next steps": "下一步建议",
     "Recommended · Tab": "推荐 · Tab",
 })
+
+
+MESSAGES.update({
+    "Copy feedback": "复制回复",
+    "Copy selection": "复制选中的文字",
+})
