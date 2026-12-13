@@ -1569,8 +1569,22 @@ def _rewrite_label(scene):
     return tr('Restore original' if _rewrite_original(scene) is not None else 'Optimize prompt')
 
 
+def _rewrite_scope(context):
+    scene = context.scene
+    layer = context.view_layer
+    objects = getattr(context, 'selected_objects', None)
+    if objects is None:
+        objects = (obj for obj in layer.objects if obj.select_get(view_layer=layer))
+    selected = tuple(sorted((obj.name, obj.type) for obj in objects))
+    active = layer.objects.active
+    references = tuple((kind, name) for kind, name, _library in scene_references.snapshot(scene))
+    return dict(only_selected=scene.blendrelay_only_selected,
+                active_object=active.name if active and (active.name, active.type) in selected else '',
+                selected_objects=selected, attached_scene_references=references)
+
+
 def _request_rewrite(context):
-    from . import bridge_ui, prompt_rewrite, setup_check
+    from . import bridge_ui, prompt_rewrite, rewrite_context, setup_check
     scene = context.scene
     if STATE['rewrite_job'] is not None:
         return
@@ -1589,12 +1603,26 @@ def _request_rewrite(context):
     if not executable:
         _flash(tr('Codex is required to optimize the draft.'))
         return
+    follow_scene(scene)
+    attachments = tuple(bridge_ui.reference_images(scene))
+    chat_folder = Path(_chat['folder']) if _chat['folder'] else None
+    hints, image_paths = rewrite_context.build(draft, activity(), images=attachments,
+                                               trusted_image_root=chat_folder.parent if chat_folder else None)
+    scope = _rewrite_scope(context)
+    collections = [layer.name for layer in context.view_layer.layer_collection.children if layer.visible_get()]
+    hints['scene'] = dict(name=scene.name, visible_collections=collections[:12],
+                          only_selected=scope['only_selected'],
+                          active_object=scope['active_object'],
+                          selected_objects=[dict(name=name, type=kind) for name, kind in scope['selected_objects'][:16]],
+                          attached_scene_references=[dict(kind=kind, name=name)
+                                                     for kind, name in scope['attached_scene_references'][:24]])
     replies = queue.SimpleQueue()
-    STATE['rewrite_job'] = (scene, draft, replies)
+    STATE['rewrite_job'] = dict(scene=scene, draft=draft, replies=replies, file=bpy.data.filepath,
+                                chat=(_chat['key'], _chat['id']), attachments=attachments, scope=scope)
 
     def work():
         try:
-            replies.put(prompt_rewrite.rewrite(executable, draft))
+            replies.put(prompt_rewrite.rewrite(executable, draft, context=hints, images=image_paths))
         except Exception:
             replies.put(None)
 
@@ -1606,13 +1634,16 @@ def _poll_rewrite(scene):
     job = STATE['rewrite_job']
     if job is None or _draft_marked(scene):
         return
-    owner, draft, replies = job
     try:
-        result = replies.get_nowait()
+        result = job['replies'].get_nowait()
     except queue.Empty:
         return
     STATE['rewrite_job'] = None
-    if owner != scene or scene.blendrelay_codex_prompt != draft:
+    from . import bridge_ui
+    draft = job['draft']
+    if (job['scene'] != scene or scene.blendrelay_codex_prompt != draft
+            or job['file'] != bpy.data.filepath or job['chat'] != (_chat['key'], _chat['id'])
+            or job['attachments'] != tuple(bridge_ui.reference_images(scene)) or job['scope'] != _rewrite_scope(bpy.context)):
         _flash(tr('The draft changed. Your current text was kept.'))
     elif result is None:
         _flash(tr('Could not optimize. Your draft was kept.'))
@@ -1620,6 +1651,8 @@ def _poll_rewrite(scene):
         STATE['rewrite_originals'][scene.as_pointer()] = (scene, draft)
         scene.blendrelay_codex_prompt = result
         STATE['rewrite_scroll'] = 0
+    else:
+        _flash(tr('Your draft is already clear.'))
     tag_redraw()
 
 
@@ -2038,7 +2071,7 @@ def draw_editor():
         editor = STATE['native']
         if not draft and not editor.marked() and not editor.current():
             hint = (STATE['followups'][0] if _suggestion_visible(scene) else
-                    tr('Write a follow-up…' if running else 'Type your message…'))
+                    tr('Write a follow-up…' if running else 'Describe what you want to see…'))
             _text(_fit(hint, field[2], 15 * s), field[0], field_top - 21 * s, 15 * s, FAINT)
     else:
         _box(0, 0, region.width, conv_bottom, 0, BG)
@@ -2178,7 +2211,7 @@ def _send(context):
         STATE['queued_followup'] = None
     STATE['rewrite_originals'].pop(context.scene.as_pointer(), None)
     job = STATE['rewrite_job']
-    if job and job[0] == context.scene:
+    if job and job['scene'] == context.scene:
         STATE['rewrite_job'] = None
     context.scene.blendrelay_codex_prompt = ''
     bridge_ui.detach_sent_references(context.scene)

@@ -441,6 +441,7 @@ MESSAGES.update({
 
 MESSAGES.update({
     "Type your message…": "输入消息…",
+    "Describe what you want to see…": "说说哪里不对，或你想看到什么…",
     "Send": "发送",
     "Stop": "停止",
 })
@@ -464,9 +465,10 @@ MESSAGES.update({
     "Optimizing…": "优化中…",
     "Restore original": "恢复原稿",
     "Optimized draft": "优化后的草稿",
-    "Write a draft first.": "请先输入指令。",
+    "Write a draft first.": "先用自己的话说说你看到的问题，或想要的样子。",
     "Codex is required to optimize the draft.": "请先在设置中配置 Codex，再优化指令。",
     "The draft changed. Your current text was kept.": "草稿已修改，保留当前内容。",
+    "Your draft is already clear.": "这条已经说清楚了，保留原文。",
     "Could not optimize. Your draft was kept.": "优化失败，原稿已保留。",
 })
 
