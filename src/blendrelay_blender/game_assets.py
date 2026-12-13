@@ -1,0 +1,413 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Find loose building parts, review doubtful matches, and package them as an asset."""
+
+from dataclasses import dataclass
+import json
+import re
+
+import bpy
+import gpu
+from gpu_extras.batch import batch_for_shader
+from mathutils import Vector
+
+from .localization import tr
+
+ROOT_KEY = 'blendrelay_game_asset'
+MEMBERS_KEY = 'blendrelay_game_asset_members'
+
+# Longer phrases are ordered before their generic forms, such as 门扇 before 门.
+ROLES = {
+    'foundation': ('地基', '石基', '房基', '屋基', '台基', '基础', 'foundation', 'plinth', 'base'),
+    'roof': ('屋面', '屋顶', '屋脊', '瓦脊', '逐列瓦垄', '瓦垄', '檐梁', '屋檐', 'roof', 'eaves', 'ridge'),
+    'shell': ('围护', '墙体', '山墙', '外墙', '地板', '木柱', '柱子', '横梁', '门框', '窗框',
+              '门阶', '墙', '柱', '梁', 'wall', 'floor', 'beam', 'post', 'column', 'trim'),
+    'movable': ('门扇', '门板', '格窗', '窗扇', '窗户', '百叶窗', '门', '窗', 'door', 'window', 'shutter'),
+    'accessory': ('门前石踏步', '石踏步', '踏步', '台阶', '花槽', 'steps', 'stairs'),
+}
+PART_TERMS = sorted((word for terms in ROLES.values() for word in terms), key=len, reverse=True)
+PART_END = re.compile(r'[\s·_.-]*(' + '|'.join(map(re.escape, PART_TERMS)) + r')[\s_.-]*\d*$',
+                      re.IGNORECASE)
+ROLE_BY_TERM = {word: role for role, terms in ROLES.items() for word in terms}
+OUTSIDE = re.compile(r'接路|小径|坡道|河岸|地形|树林|水面|碎岩|岩石|石桥|道路|篱笆|'
+                     r'\b(?:path|road|terrain|water|tree|rock|bridge|fence)\b', re.IGNORECASE)
+OUTLINE_EDGES = [(i, j) for i in range(8) for j in range(i + 1, 8) if (i ^ j) in (1, 2, 4)]
+
+
+@dataclass
+class Part:
+    object: bpy.types.Object
+    family: str
+    role: str
+    low: Vector
+    high: Vector
+
+    @property
+    def center(self):
+        return (self.low + self.high) * .5
+
+
+@dataclass
+class Plan:
+    name: str
+    seed: Part
+    members: list
+    review: list
+    foundation: Part | None
+
+
+def part_name(name):
+    serial_free = re.sub(r'\.\d{3,}$', '', name)
+    match = PART_END.search(serial_free)
+    if not match:
+        return serial_free, ''
+    term = match[1].casefold()
+    family = serial_free[:match.start()].strip(' _.-·')
+    # A generic English word at the end of an unrelated word is not a role label.
+    if family and term.isascii() and serial_free[match.start()].isalnum():
+        return serial_free, ''
+    return family, ROLE_BY_TERM[term]
+
+
+def part(obj):
+    family, role = part_name(obj.name)
+    corners = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
+    low = Vector(min(vertex[i] for vertex in corners) for i in range(3))
+    high = Vector(max(vertex[i] for vertex in corners) for i in range(3))
+    return Part(obj, family, role, low, high)
+
+
+def eligible(obj):
+    return (obj.type == 'MESH' and obj.parent is None and not obj.constraints
+            and not obj.animation_data and obj.library is None and obj.override_library is None
+            and obj.data is not None and len(obj.data.vertices) > 0)
+
+
+def asset_root(obj):
+    while obj is not None:
+        if obj.type == 'EMPTY' and obj.get(ROOT_KEY):
+            return obj
+        obj = obj.parent
+    return None
+
+
+def xy_overlap(a, b, margin=0):
+    return all(a.high[i] + margin >= b.low[i] and b.high[i] + margin >= a.low[i] for i in (0, 1))
+
+
+def fit_inside(part_, footprint, margin):
+    return all(footprint.low[i] - margin <= part_.low[i] and part_.high[i] <= footprint.high[i] + margin
+               for i in (0, 1))
+
+
+def infer(context, seed_object):
+    if not eligible(seed_object):
+        raise ValueError('Select a loose, editable mesh in Object Mode.')
+    seed = part(seed_object)
+    view = context.view_layer
+    # Selection-based discovery admits other visible objects from the same view layer.
+    parts = [part(obj) for obj in view.objects
+             if obj != seed_object and eligible(obj) and obj.visible_get(view_layer=view)
+             and not OUTSIDE.search(obj.name.replace('_', ' '))]
+    peers = [p for p in parts if seed.role and seed.family and p.family.casefold() == seed.family.casefold()
+             and p.role and xy_overlap(seed, p)]
+    base_candidates = [p for p in (seed, *peers) if p.role == 'foundation']
+    foundation = min(base_candidates, key=lambda p: ((p.center.xy - seed.center.xy).length_squared, p.low.z),
+                     default=None)
+    footprint = foundation or seed
+    extent = max(footprint.high.x - footprint.low.x, footprint.high.y - footprint.low.y, .1)
+    margin = max(.04, min(.8, extent * .08))
+    floor = footprint.low.z if foundation else seed.low.z - extent * .8
+    ceiling = max(seed.high.z, footprint.high.z) + extent * .28
+    collections = set(seed_object.users_collection)
+    members = [seed]
+    review = []
+
+    for candidate in parts:
+        if not xy_overlap(footprint, candidate, margin):
+            continue
+        if candidate.high.z < floor - margin or candidate.low.z > ceiling:
+            continue
+        same_family = bool(seed.role and seed.family and candidate.family.casefold() == seed.family.casefold())
+        same_collection = bool(collections.intersection(candidate.object.users_collection))
+        contained = fit_inside(candidate, footprint, margin)
+        close_to_seed = xy_overlap(seed, candidate, margin)
+        if same_family and candidate.role and same_collection and (contained or close_to_seed):
+            if candidate.role != 'accessory' and (candidate.role != 'foundation' or candidate is foundation):
+                members.append(candidate)
+            else:
+                review.append((candidate, 'Possible foundation or nearby accessory'))
+        elif same_family and (contained or candidate.role == 'accessory' or close_to_seed):
+            review.append((candidate, 'Matching name, uncertain boundary or collection'))
+        elif same_collection and contained and not (candidate.family and candidate.role):
+            review.append((candidate, 'Fits the footprint, ownership is unlabeled'))
+
+    return Plan(seed.family or seed_object.name, seed, members, review, foundation)
+
+
+def pivot_location(members, foundation):
+    if foundation:
+        return Vector((foundation.center.x, foundation.center.y, foundation.low.z))
+    low = [min(p.low[i] for p in members) for i in range(3)]
+    high = [max(p.high[i] for p in members) for i in range(3)]
+    return Vector(((low[0] + high[0]) * .5, (low[1] + high[1]) * .5, low[2]))
+
+
+def select_object(context, obj):
+    for selected in context.selected_objects:
+        selected.select_set(False)
+    obj.select_set(True)
+    context.view_layer.objects.active = obj
+
+
+def organize(context, plan, approved):
+    members = plan.members + [p for p, _ in plan.review if p.object.name in approved]
+    foundation = plan.foundation if any(p is plan.foundation for p in members) else None
+    if not foundation:
+        foundation = min((p for p in members if p.role == 'foundation'), key=lambda p: p.low.z, default=None)
+    collection = next((c for c in plan.seed.object.users_collection if c.library is None), context.scene.collection)
+    root = bpy.data.objects.new(f'Asset · {plan.name}', None)
+    originals = {p.object: p.object.matrix_parent_inverse.copy() for p in members}
+    try:
+        collection.objects.link(root)
+        root.location = pivot_location(members, foundation)
+        if foundation:
+            root.rotation_mode = 'QUATERNION'
+            root.rotation_quaternion = foundation.object.matrix_world.to_quaternion()
+        root.empty_display_type = 'PLAIN_AXES'
+        root.empty_display_size = max(.15, min(1.2, (plan.seed.high - plan.seed.low).length * .1))
+        root[ROOT_KEY] = True
+        root[MEMBERS_KEY] = json.dumps([p.object.name for p in members], ensure_ascii=False)
+        root['blendrelay_asset_pivot_source'] = foundation.object.name if foundation else 'Bounds'
+        context.view_layer.update()
+        inverse = root.matrix_world.inverted()
+        for member in members:
+            member.object.parent = root
+            member.object.matrix_parent_inverse = inverse
+        context.view_layer.update()
+        select_object(context, root)
+    except Exception:
+        for obj, inverse in originals.items():
+            if obj.parent == root:
+                obj.parent = None
+                obj.matrix_parent_inverse = inverse
+        bpy.data.objects.remove(root, do_unlink=True)
+        raise
+    return root
+
+
+def dissolve(context, root):
+    recorded = set(json.loads(root.get(MEMBERS_KEY, '[]')))
+    children = tuple(root.children)
+    if {obj.name for obj in children} != recorded:
+        raise ValueError('The asset hierarchy changed. Use Blender Undo to undo the original operation.')
+    transforms = {obj: obj.matrix_world.copy() for obj in children}
+    for obj, matrix in transforms.items():
+        obj.parent = None
+        obj.matrix_parent_inverse.identity()
+        obj.matrix_world = matrix
+    bpy.data.objects.remove(root, do_unlink=True)
+    context.view_layer.update()
+    if children:
+        select_object(context, children[0])
+
+
+def redraw_review(_item, context):
+    if context.area:
+        context.area.tag_redraw()
+
+
+class BR_PG_AssetReview(bpy.types.PropertyGroup):
+    object_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    reason: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    include: bpy.props.BoolProperty(default=False, options={'SKIP_SAVE'}, update=redraw_review)
+
+
+_preview = None
+
+
+@bpy.app.handlers.persistent
+def stop_preview(*_):
+    global _preview
+    if _preview is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_preview, 'WINDOW')
+        _preview = None
+
+
+def draw_review(area_id, object_names, rows):
+    if bpy.context.area is None or bpy.context.area.as_pointer() != area_id:
+        return
+    approved = {row.object_name for row in rows if row.include}
+    shader = gpu.shader.from_builtin('UNIFORM_COLOR')
+    depth = gpu.state.depth_test_get()
+    gpu.state.depth_test_set('NONE')
+    try:
+        for name in object_names:
+            obj = bpy.context.scene.objects.get(name)
+            if obj is None:
+                continue
+            bounds = part(obj)
+            coords = [tuple(bounds.high[i] if bit & (1 << i) else bounds.low[i] for i in range(3))
+                      for bit in range(8)]
+            shader.bind()
+            shader.uniform_float('color', (0.40, .92, .56, 1) if name in approved else (1, .64, .13, 1))
+            batch_for_shader(shader, 'LINES', {'pos': coords}, indices=OUTLINE_EDGES).draw(shader)
+    finally:
+        gpu.state.depth_test_set(depth)
+
+
+def finish_preview(context):
+    stop_preview()
+    if context.area is not None:
+        context.area.tag_redraw()
+
+
+class BR_OT_OrganizeGameAsset(bpy.types.Operator):
+    bl_idname = 'blendrelay.organize_game_asset'
+    bl_label = 'Organize as Game Asset'
+    bl_description = 'Find an assembly from the selected part and place its root at the foundation'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    seed_name: bpy.props.StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
+    review: bpy.props.CollectionProperty(type=BR_PG_AssetReview, options={'SKIP_SAVE', 'HIDDEN'})
+    reviewed: bpy.props.BoolProperty(options={'SKIP_SAVE', 'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(context.mode == 'OBJECT' and obj and (obj.type == 'MESH' or asset_root(obj)))
+
+    def invoke(self, context, _event):
+        global _preview
+        seed = context.active_object
+        root = asset_root(seed)
+        if root:
+            select_object(context, root)
+            return {'FINISHED'}
+        try:
+            plan = infer(context, seed)
+        except ValueError as error:
+            self.report({'WARNING'}, tr(str(error)))
+            return {'CANCELLED'}
+        self.seed_name = seed.name
+        self.review.clear()
+        if not plan.review and plan.foundation:
+            return self.execute(context)
+        for candidate, reason in plan.review:
+            row = self.review.add()
+            row.object_name = candidate.object.name
+            row.reason = reason
+        self.reviewed = True
+        self._count = len(plan.members)
+        self._has_foundation = plan.foundation in plan.members
+        stop_preview()
+        if plan.review and context.area and context.area.type == 'VIEW_3D':
+            names = [candidate.object.name for candidate, _ in plan.review]
+            _preview = bpy.types.SpaceView3D.draw_handler_add(
+                draw_review, (context.area.as_pointer(), names, self.review), 'WINDOW', 'POST_VIEW')
+            context.area.tag_redraw()
+        return context.window_manager.invoke_props_dialog(
+            self, width=470, title=tr('Organize as Game Asset'), confirm_text=tr('Organize Asset'), translate=False)
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text=tr('{count} parts matched', count=getattr(self, '_count', 0)), icon='CHECKMARK')
+        if not getattr(self, '_has_foundation', True):
+            layout.label(text=tr('No confirmed foundation. The pivot uses the bottom of the included parts.'), icon='INFO')
+        if self.review:
+            layout.label(text=tr('Amber means uncertain. Check the parts to include.'), icon='QUESTION')
+            for row in self.review:
+                line = layout.row()
+                line.prop(row, 'include', text=row.object_name)
+                line.label(text=tr(row.reason))
+        layout.label(text=tr('Doors, windows, and other parts remain separate meshes.'))
+
+    def execute(self, context):
+        finish_preview(context)
+        seed = context.view_layer.objects.get(self.seed_name) if self.seed_name else context.active_object
+        if not seed:
+            return {'CANCELLED'}
+        root = asset_root(seed)
+        if root:
+            select_object(context, root)
+            return {'FINISHED'}
+        try:
+            plan = infer(context, seed)
+            approved = {row.object_name for row in self.review if row.include}
+            if plan.review and (not self.reviewed or set(row.object_name for row in self.review) !=
+                                {candidate.object.name for candidate, _ in plan.review}):
+                self.report({'WARNING'}, tr('Open the asset organizer to review uncertain parts.'))
+                return {'CANCELLED'}
+            root = organize(context, plan, approved)
+        except (ValueError, RuntimeError) as error:
+            self.report({'WARNING'}, tr(str(error)))
+            return {'CANCELLED'}
+        self.report({'INFO'}, tr('Organized {count} parts. The asset root is selected.', count=len(root.children)))
+        return {'FINISHED'}
+
+    def cancel(self, context):
+        finish_preview(context)
+
+
+class BR_OT_UnpackGameAsset(bpy.types.Operator):
+    bl_idname = 'blendrelay.unpack_game_asset'
+    bl_label = 'Undo Asset Organization'
+    bl_description = 'Remove the generated root and keep the current placement of its parts'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and bool(asset_root(context.active_object))
+
+    def execute(self, context):
+        try:
+            dissolve(context, asset_root(context.active_object))
+        except (ValueError, RuntimeError) as error:
+            self.report({'WARNING'}, tr(str(error)))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+def draw_actions(layout, context):
+    root = asset_root(context.active_object)
+    layout.operator(BR_OT_OrganizeGameAsset.bl_idname,
+                    text=tr('Select Whole Asset' if root else 'Organize as Game Asset'), icon='OUTLINER_OB_EMPTY')
+    if root:
+        layout.operator(BR_OT_UnpackGameAsset.bl_idname, text=tr('Undo Asset Organization'), icon='LOOP_BACK')
+
+
+def draw_context_menu(self, context):
+    if BR_OT_OrganizeGameAsset.poll(context):
+        self.layout.separator()
+        self.layout.operator_context = 'INVOKE_DEFAULT'
+        draw_actions(self.layout, context)
+
+
+class BR_PT_GameAsset(bpy.types.Panel):
+    bl_idname = 'BR_PT_game_asset'
+    bl_label = 'Game Asset'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'BlendRelay'
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        self.layout.operator_context = 'INVOKE_DEFAULT'
+        draw_actions(self.layout, context)
+
+
+CLASSES = (BR_PG_AssetReview, BR_OT_OrganizeGameAsset, BR_OT_UnpackGameAsset, BR_PT_GameAsset)
+
+
+def register():
+    for cls in CLASSES:
+        bpy.utils.register_class(cls)
+    bpy.types.VIEW3D_MT_object_context_menu.append(draw_context_menu)
+    bpy.app.handlers.load_pre.append(stop_preview)
+
+
+def unregister():
+    stop_preview()
+    bpy.app.handlers.load_pre.remove(stop_preview)
+    bpy.types.VIEW3D_MT_object_context_menu.remove(draw_context_menu)
+    for cls in reversed(CLASSES):
+        bpy.utils.unregister_class(cls)
