@@ -15,7 +15,7 @@ bl_info = {
 def register():
     from . import asset_batch, asset_check, asset_convenience, asset_delivery, asset_game_meshes
     from . import asset_pipeline, asset_placement, asset_road, asset_views
-    from . import bridge_ui as ui, game_assets, localization, route_check, scene_references
+    from . import bridge_ui as ui, game_assets, ground_batch, localization, route_check, scene_references
     localization.register()
     try:
         scene_references.register()
@@ -24,6 +24,7 @@ def register():
         asset_check.register()
         asset_convenience.register()
         asset_placement.register()
+        ground_batch.register()
         asset_road.register()
         asset_delivery.register()
         route_check.register()
@@ -38,7 +39,7 @@ def register():
 def unregister():
     from . import asset_batch, asset_check, asset_convenience, asset_delivery, asset_game_meshes
     from . import asset_pipeline, asset_placement, asset_road, asset_views
-    from . import bridge_ui as ui, game_assets, localization, route_check, scene_references
+    from . import bridge_ui as ui, game_assets, ground_batch, localization, route_check, scene_references
     try:
         asset_views.unregister()
         asset_pipeline.unregister()
@@ -47,6 +48,7 @@ def unregister():
         route_check.unregister()
         asset_delivery.unregister()
         asset_road.unregister()
+        ground_batch.unregister()
         asset_placement.unregister()
         asset_convenience.unregister()
         asset_check.unregister()

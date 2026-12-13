@@ -245,7 +245,7 @@ class GroundPlan:
     pad: tuple | None = None
 
 
-def ground_plan(context, obj):
+def ground_plan(context, obj, *, extra_excluded=(), update=True):
     if (obj is None or not obj.visible_get(view_layer=context.view_layer)
             or (obj.type != 'MESH' and assets.asset_root(obj) != obj)):
         raise ValueError('Select a movable mesh or organized asset in Object Mode.')
@@ -254,10 +254,11 @@ def ground_plan(context, obj):
     meshes = meshes_under(obj)
     if not meshes:
         raise ValueError('The asset footing could not be sampled.')
-    context.view_layer.update()
+    if update:
+        context.view_layer.update()
     depsgraph = context.evaluated_depsgraph_get()
     units = metres_per_unit(context.scene)
-    excluded = {obj, *obj.children_recursive}
+    excluded = {obj, *obj.children_recursive, *extra_excluded}
     is_stair = stair(obj)
     if is_stair and any(part.get(FOOTING_KEY) for part in excluded):
         if asset_check.check_stair(obj, depsgraph, units) is None:
@@ -293,6 +294,15 @@ def ground_plan(context, obj):
 
 
 
+def apply_ground_movement(plan):
+    source = plan.obj
+    move = plan.movement
+    if parent := source.parent:
+        transform = parent.matrix_world @ source.matrix_parent_inverse
+        move = transform.to_3x3().inverted() @ move
+    source.location += move
+
+
 class BR_OT_GroundAsset(bpy.types.Operator):
     bl_idname = 'blendrelay.ground_asset'
     bl_label = 'Ground Asset in One Click'
@@ -308,12 +318,16 @@ class BR_OT_GroundAsset(bpy.types.Operator):
         return context.mode == 'OBJECT'
 
     def invoke(self, context, _event):
+        from . import scatter_ground
+        source = placement_object(context, self.target)
+        if scatter_ground.is_scatter_batch(source) or (not self.target and len(context.selected_objects) > 1):
+            return bpy.ops.blendrelay.ground_selected('INVOKE_DEFAULT', target=self.target)
         area = assets.asset_viewport(context)
         if area is None:
             self.report({'WARNING'}, tr('A 3D viewport is required for the placement preview.'))
             return {'CANCELLED'}
         try:
-            plan = ground_plan(context, placement_object(context, self.target))
+            plan = ground_plan(context, source)
         except ValueError as error:
             self.report({'WARNING'}, tr(str(error)))
             return {'CANCELLED'}
@@ -362,10 +376,7 @@ class BR_OT_GroundAsset(bpy.types.Operator):
             if plan.pad:
                 create_footing(context, source, plan.pad)
             else:
-                move = plan.movement
-                if parent := source.parent:
-                    move = (parent.matrix_world @ source.matrix_parent_inverse).to_3x3().inverted() @ move
-                source.location += move
+                apply_ground_movement(plan)
         except (RuntimeError, ValueError) as error:
             self.report({'WARNING'}, str(error))
             return {'CANCELLED'}
