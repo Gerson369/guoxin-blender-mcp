@@ -18,6 +18,7 @@ DOWN = asset_check.DOWN
 FOOTING_KEY = "blendrelay_stair_footing"
 PREVIEW_COLOR = (0.38, .94, .64, 1)
 _previews = set()
+_array_pickers = {}
 
 
 def metres_per_unit(scene):
@@ -86,6 +87,8 @@ def remove_preview(handle):
 
 @bpy.app.handlers.persistent
 def clear_previews(*_):
+    for picker in tuple(_array_pickers.values()):
+        picker.cancel(None)
     for handle in tuple(_previews):
         remove_preview(handle)
 
@@ -346,12 +349,12 @@ class BR_OT_GroundAsset(bpy.types.Operator):
             return bpy.ops.blendrelay.ground_selected('INVOKE_DEFAULT', target=self.target)
         area = assets.asset_viewport(context)
         if area is None:
-            self.report({'WARNING'}, tr('A 3D viewport is required for the placement preview.'))
+            assets.tool_report(self, context, tr('A 3D viewport is required for the placement preview.'), 'WARNING')
             return {'CANCELLED'}
         try:
             plan = ground_plan(context, source)
         except ValueError as error:
-            self.report({'WARNING'}, tr(str(error)))
+            assets.tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
         self._scene = context.scene
         self._source = plan.obj
@@ -384,15 +387,16 @@ class BR_OT_GroundAsset(bpy.types.Operator):
         self.cancel(context)
         source = getattr(self, '_source', None)
         if source is None or context.scene != self._scene:
+            assets.tool_report(self, context, tr('Open the grounding preview first.'), 'WARNING')
             return {'CANCELLED'}
         try:
             plan = ground_plan(context, source)
         except (ReferenceError, ValueError) as error:
-            self.report({'WARNING'}, tr(str(error)))
+            assets.tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
         if (source.matrix_world != self._matrix or plan.pad != self._pad
                 or (plan.movement - self._movement).length > .002 / metres_per_unit(context.scene)):
-            self.report({'WARNING'}, tr('The ground changed after preview. Run the tool again.'))
+            assets.tool_report(self, context, tr('The ground changed after preview. Run the tool again.'), 'WARNING')
             return {'CANCELLED'}
         try:
             if plan.pad:
@@ -400,11 +404,13 @@ class BR_OT_GroundAsset(bpy.types.Operator):
             else:
                 apply_ground_movement(plan)
         except (RuntimeError, ValueError) as error:
-            self.report({'WARNING'}, str(error))
+            assets.tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
         context.view_layer.update()
         if stair(source):
             asset_check.refresh_after_stair_fix(context)
+        message = 'Added a stair footing for {name}.' if plan.pad else 'Adjusted ground contact for {name}.'
+        assets.tool_report(self, context, tr(message, name=source.name))
         return {'FINISHED'}
 
 
@@ -429,11 +435,16 @@ def pick_ground(context, origin, direction, distance, excluded=()):
 
 def array_source(context):
     obj = context.view_layer.objects.active
+    if obj not in getattr(context, 'selected_objects', ()):
+        return None
     if obj and obj.type == 'EMPTY' and assets.asset_root(obj) == obj:
         members = meshes_under(obj)
         obj = members[0] if len(members) == 1 else None
+    area = assets.asset_viewport(context)
+    viewport = area.spaces.active if area else None
     if (static_transform(obj) and obj.type == 'MESH' and obj.data.vertices and not obj.children
-            and obj.instance_type == 'NONE' and obj.visible_get(view_layer=context.view_layer)):
+            and not assets.is_generated_helper(obj) and obj.instance_type == 'NONE'
+            and obj.visible_get(view_layer=context.view_layer, viewport=viewport)):
         return obj
     return None
 
@@ -465,18 +476,27 @@ class BR_OT_SpaceAssetEvenly(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and context.view_layer.objects.active is not None and assets.asset_viewport(context) is not None
+        if context.mode != 'OBJECT' or assets.asset_viewport(context) is None:
+            cls.poll_message_set(tr('A 3D viewport is required for the placement preview.'))
+            return False
+        return True
 
-    def _hint(self, message, **values):
-        self._area.header_text_set(tr(message, **values))
+    def _hint(self, context, message, **values):
+        label = tr(message, **values)
+        self._area.header_text_set(label)
         self._area.tag_redraw()
+        assets.tool_report(self, context, label)
 
     def invoke(self, context, _event):
         self._source = array_source(context)
         if self._source is None:
-            self.report({'WARNING'}, tr('Select a single mesh such as a post, rock, or lamp.'))
+            assets.tool_report(self, context, tr('Select a single mesh such as a post, rock, or lamp.'), 'WARNING')
             return {'CANCELLED'}
         self._area = assets.asset_viewport(context)
+        self._window_id = context.window.as_pointer()
+        previous = _array_pickers.get(self._window_id)
+        if previous is not None:
+            previous.cancel(context)
         self._scene = context.scene
         self._screen = context.screen
         self._points = []
@@ -486,7 +506,8 @@ class BR_OT_SpaceAssetEvenly(bpy.types.Operator):
         self._handle = bpy.types.SpaceView3D.draw_handler_add(
             self._draw, (), 'WINDOW', 'POST_VIEW')
         _previews.add(self._handle)
-        self._hint('Click the start point on the ground · Esc cancels')
+        _array_pickers[self._window_id] = self
+        self._hint(context, 'Click the start point on the ground · Esc cancels')
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
 
@@ -501,12 +522,15 @@ class BR_OT_SpaceAssetEvenly(bpy.types.Operator):
         self._bounds = (corners,)
         self._segments = [(start, end)]
         if self._offsets:
-            self._hint('{count} copies · Scroll to change count · Enter applies · Esc cancels', count=self.count)
+            self._hint(context, '{count} copies · Scroll to change count · Enter applies · Esc cancels', count=self.count)
         else:
-            self._hint('Some copies have no ground support · Backspace repicks the end')
+            self._hint(context, 'Some copies have no ground support · Backspace repicks the end')
 
     def cancel(self, _context):
         remove_preview(getattr(self, '_handle', None))
+        if _array_pickers.get(getattr(self, '_window_id', None)) != self:
+            return
+        _array_pickers.pop(self._window_id)
         if hasattr(self, '_area'):
             try:
                 self._area.header_text_set(None)
@@ -520,27 +544,41 @@ class BR_OT_SpaceAssetEvenly(bpy.types.Operator):
             return {'CANCELLED'}
         if event.value != 'PRESS':
             return {'PASS_THROUGH'}
-        if event.type in {'ESC', 'RIGHTMOUSE'}:
+        if event.type == 'ESC':
             self.cancel(context)
+            assets.tool_report(self, context, tr('Placement canceled.'))
             return {'CANCELLED'}
+        hit = None
+        if event.type in {'LEFTMOUSE', 'RIGHTMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE'}:
+            hit = asset_selection.viewport_region(self._screen, event.mouse_x, event.mouse_y)
+            if not hit or hit[0] != self._area:
+                return {'PASS_THROUGH'}
+            if event.type == 'RIGHTMOUSE':
+                self.cancel(context)
+                assets.tool_report(self, context, tr('Placement canceled.'))
+                return {'CANCELLED'}
         if len(self._points) == 2:
             if event.type in {'RET', 'NUMPAD_ENTER'}:
-                return self.execute(context) if self._offsets else {'RUNNING_MODAL'}
+                if self._offsets:
+                    return self.execute(context)
+                self._hint(context, 'Some copies have no ground support · Backspace repicks the end')
+                return {'RUNNING_MODAL'}
             if event.type in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'EQUAL', 'MINUS', 'NUMPAD_PLUS', 'NUMPAD_MINUS'}:
-                self.count += 1 if event.type in {'WHEELUPMOUSE', 'EQUAL', 'NUMPAD_PLUS'} else -1
-                self._update(context)
+                count = min(64, max(2, self.count + (
+                    1 if event.type in {'WHEELUPMOUSE', 'EQUAL', 'NUMPAD_PLUS'} else -1)))
+                if count != self.count:
+                    self.count = count
+                    self._update(context)
                 return {'RUNNING_MODAL'}
         if event.type == 'BACK_SPACE' and self._points:
             self._points.pop()
-            self._offsets, self._segments = (), []
-            self._hint('Click the end point on the ground · Esc cancels' if self._points
+            self._offsets = ()
+            self._show_start()
+            self._hint(context, 'Click the end point on the ground · Esc cancels' if self._points
                        else 'Click the start point on the ground · Esc cancels')
             return {'RUNNING_MODAL'}
         if event.type != 'LEFTMOUSE' or len(self._points) == 2:
             return {'PASS_THROUGH'}
-        hit = asset_selection.viewport_region(self._screen, event.mouse_x, event.mouse_y)
-        if not hit or hit[0] != self._area:
-            return {'RUNNING_MODAL'}
         area, region = hit
         space = area.spaces.active
         view = space.region_3d
@@ -551,17 +589,28 @@ class BR_OT_SpaceAssetEvenly(bpy.types.Operator):
         direction = view3d_utils.region_2d_to_vector_3d(region, view, coords)
         point = pick_ground(context, origin, direction, space.clip_end, (self._source,))
         if point is None or self._points and (point.xy - self._points[0].xy).length * metres_per_unit(context.scene) < .05:
-            self._hint('Choose a visible ground point farther along the line.')
+            self._hint(context, 'Choose a visible ground point farther along the line.')
             return {'RUNNING_MODAL'}
         self._points.append(point)
         if len(self._points) == 1:
-            self._hint('Click the end point on the ground · Esc cancels')
+            self._show_start()
+            self._hint(context, 'Click the end point on the ground · Esc cancels')
         else:
             self._update(context)
         return {'RUNNING_MODAL'}
 
+    def _show_start(self):
+        self._segments = []
+        if self._points:
+            start = self._points[0]
+            radius = .12 / metres_per_unit(self._scene)
+            for axis in (Vector((radius, 0, 0)), Vector((0, radius, 0))):
+                self._segments.append((start - axis, start + axis))
+
     def execute(self, context):
         if not getattr(self, '_offsets', ()):
+            assets.tool_report(self, context, tr('Start the preview and pick two ground points before applying placement.'),
+                               'WARNING')
             return {'CANCELLED'}
         try:
             source = self._source
@@ -573,7 +622,7 @@ class BR_OT_SpaceAssetEvenly(bpy.types.Operator):
                 raise ValueError('The ground changed after preview. Run the tool again.')
         except (ReferenceError, ValueError) as error:
             self.cancel(context)
-            self.report({'WARNING'}, tr(str(error)))
+            assets.tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
 
         self.cancel(context)
@@ -591,9 +640,9 @@ class BR_OT_SpaceAssetEvenly(bpy.types.Operator):
         except (ReferenceError, RuntimeError, ValueError) as error:
             for copy in created:
                 bpy.data.objects.remove(copy, do_unlink=True)
-            self.report({'WARNING'}, str(error))
+            assets.tool_report(self, context, str(error), 'WARNING')
             return {'CANCELLED'}
-        self.report({'INFO'}, tr('Placed {count} copies', count=len(created)))
+        assets.tool_report(self, context, tr('Placed {count} copies', count=len(created)))
         return {'FINISHED'}
 
 

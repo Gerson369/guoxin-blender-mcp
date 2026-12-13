@@ -12,11 +12,13 @@ from mathutils import Vector
 from mathutils.kdtree import KDTree
 
 from . import game_assets
+from .asset_placement import metres_per_unit
 from .localization import tr
 
 
 ROAD_NAME = re.compile(r'路|官道|村巷|小径|坡道|桥面|搭接板|栈道|\b(?:road|path|trail|bridge|junction)\b', re.I)
-NOT_ROAD = re.compile(r'水路|地形|备份|\b(?:terrain|backup|water)\b', re.I)
+NOT_ROAD = re.compile(r'水路|地形|备份|路灯|路标|路牌|路桩|路障|栏杆|篱笆|围栏|'
+                      r'\b(?:terrain|backup|water|lamps?|signs?|bollards?|fences?|railings?)\b', re.I)
 REVIEW_NAME = re.compile(r'桥|栈道|分叉|岔路|路口|交叉|\b(?:bridge|junction|crossroad)\b', re.I)
 PATCH_MARK = 'blendrelay_road_seam_patch'
 # World-space distances in metres, converted using the current scene scale.
@@ -82,7 +84,10 @@ def road_surface(obj):
 
 def selected_roads(context):
     selected = tuple(getattr(context, 'selected_objects', ()) or ())
-    if context.mode != 'OBJECT' or len(selected) != 2 or not all(map(road_surface, selected)):
+    if context.mode != 'OBJECT' or len(selected) != 2 or any(
+        not road_surface(obj) or obj.get(PATCH_MARK) or obj.get('blendrelay_road_detour')
+        for obj in selected
+    ):
         return ()
     active = context.view_layer.objects.active
     return tuple(sorted(selected, key=lambda obj: (obj != active, obj.name)))
@@ -210,7 +215,9 @@ def touches_other_road(context, roads, matches, metres):
         points.extend((*mids, mids[0].lerp(mids[1], .5)))
     depsgraph = context.evaluated_depsgraph_get()
     for candidate in context.visible_objects:
-        if candidate in roads or not road_surface(candidate):
+        if candidate in roads or candidate.type != 'MESH' or not (
+            candidate.get(PATCH_MARK) or candidate.get('blendrelay_road_detour') or road_surface(candidate)
+        ):
             continue
         obj = candidate.evaluated_get(depsgraph)
         corners = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
@@ -236,7 +243,7 @@ def analyze(context, roads):
                    else 'Use two plain road surfaces with open edges for automatic patching.')
     if any(obj.modifiers or obj.data.shape_keys or len(obj.data.edges) > MAX_EDGES for obj in roads):
         return RoadPlan(names, unsupported)
-    metres = max(context.scene.unit_settings.scale_length, 1e-6)
+    metres = metres_per_unit(context.scene)
     left, right = (edges(obj) for obj in roads)
     if not left or not right:
         return RoadPlan(names, unsupported)
@@ -283,7 +290,7 @@ def apply_patch(context, roads, plan):
     faces = []
     indices = {}
     materials = []
-    tolerance = COINCIDENT / max(context.scene.unit_settings.scale_length, 1e-6)
+    tolerance = COINCIDENT / metres_per_unit(context.scene)
     for match in plan.matches:
         ordered = [(road, index, point) for road, ids, points in (
             (0, match.a.ids, match.a.points), (1, match.b_ids[::-1], match.b_points[::-1]),
@@ -316,9 +323,8 @@ def apply_patch(context, roads, plan):
     try:
         origin = sum(vertices, Vector()) / len(vertices)
         mesh.from_pydata([p - origin for p in vertices], [], faces)
-        material_slots = roads[0].data.materials
-        for material in material_slots:
-            mesh.materials.append(material)
+        for slot in roads[0].material_slots:
+            mesh.materials.append(slot.material)
         for face, index in zip(mesh.polygons, materials):
             if index < len(mesh.materials):
                 face.material_index = index
@@ -383,13 +389,16 @@ class BR_OT_RepairRoadSeam(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT'
+        if context.mode != 'OBJECT':
+            cls.poll_message_set(tr('Switch to Object Mode to use asset tools.'))
+            return False
+        return True
 
     def invoke(self, context, _event):
         global _preview
         roads = selected_roads(context)
         if not roads:
-            self.report({'INFO'}, tr('Select exactly two road surfaces in Object Mode.'))
+            game_assets.tool_report(self, context, tr('Select exactly two road surfaces in Object Mode.'), 'WARNING')
             return {'CANCELLED'}
         self._plan = analyze(context, roads)
         stop_preview()
@@ -415,27 +424,27 @@ class BR_OT_RepairRoadSeam(bpy.types.Operator):
         self.cancel(context)
         original = getattr(self, '_plan', None)
         if original is None:
-            self.report({'INFO'}, tr('Open the road repair preview to apply a patch.'))
+            game_assets.tool_report(self, context, tr('Open the road repair preview to apply a patch.'), 'WARNING')
             return {'CANCELLED'}
         if not original.can_apply:
+            game_assets.tool_report(self, context, tr(original.reason))
             return {'CANCELLED'}
         roads = selected_roads(context)
         if len(roads) != 2 or tuple(obj.name for obj in roads) != original.names:
-            self.report({'WARNING'}, tr('The road selection changed. Preview it again.'))
-            return {'CANCELLED'}
-        updated = analyze(context, roads)
-        if not updated.can_apply or boundary_signature(updated) != boundary_signature(original):
-            self.report({'WARNING'}, tr('The road seam changed. Preview it again.'))
+            game_assets.tool_report(self, context, tr('The road selection changed. Preview it again.'), 'WARNING')
             return {'CANCELLED'}
         try:
+            updated = analyze(context, roads)
+            if not updated.can_apply or boundary_signature(updated) != boundary_signature(original):
+                raise ValueError('The road seam changed. Preview it again.')
             apply_patch(context, roads, updated)
-        except (ValueError, RuntimeError) as error:
-            self.report({'WARNING'}, tr(str(error)))
+        except (ReferenceError, RuntimeError, TypeError, ValueError) as error:
+            game_assets.tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
         context.view_layer.update()
         from . import asset_check
         asset_check.refresh_after_road_fix(context)
-        self.report({'INFO'}, tr('Road seam patched. Blender Undo removes the patch.'))
+        game_assets.tool_report(self, context, tr('Road seam patched. Blender Undo removes the patch.'))
         return {'FINISHED'}
 
     def cancel(self, context):

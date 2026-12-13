@@ -75,7 +75,7 @@ def save_test_copy(directory, scene):
 
 
 def export_targets(context):
-    selected = tuple(context.selected_objects)
+    selected = tuple(obj for obj in context.selected_objects if obj.type not in NON_ASSET_TYPES)
     if not selected:
         raise ValueError('Select an asset or an object to export.')
     active = context.view_layer.objects.active
@@ -93,6 +93,16 @@ def export_targets(context):
     armatures = {obj.find_armature() for obj in targets if obj.type == 'MESH'}
     targets.update(armatures.intersection(layer_objects))
     return anchor, targets
+
+
+def output_selection_poll(operator, context, empty='Select an asset or an object to export.'):
+    if context.mode != 'OBJECT':
+        operator.poll_message_set(tr('Switch to Object Mode to use asset tools.'))
+        return False
+    if not any(obj.type not in NON_ASSET_TYPES for obj in (getattr(context, 'selected_objects', ()) or ())):
+        operator.poll_message_set(tr(empty))
+        return False
+    return True
 
 
 def _shift_export_roots(data, anchor, offset, expected_names):
@@ -213,14 +223,15 @@ class BR_OT_SaveAssetTestCopy(ProjectDestination, bpy.types.Operator):
     def execute(self, context):
         from . import ai_editor
         if ai_editor._running():
-            self.report({'WARNING'}, tr('Wait for the active task to finish before opening a test copy.'))
+            game_assets.tool_report(self, context, tr('Wait for the active task to finish before opening a test copy.'),
+                                    'WARNING')
             return {'CANCELLED'}
         try:
             path = save_test_copy(self.build_directory('BlendRelay Test Copies'), context.scene)
         except (OSError, RuntimeError, ValueError) as error:
-            self.report({'ERROR'}, tr(str(error)))
+            game_assets.tool_report(self, context, tr(str(error)), 'ERROR')
             return {'CANCELLED'}
-        self.report({'INFO'}, tr('Now editing test copy: {filename}', filename=path.name))
+        game_assets.tool_report(self, context, tr('Now editing test copy: {filename}', filename=path.name))
         return {'FINISHED'}
 
 
@@ -231,15 +242,15 @@ class BR_OT_ExportAssetGodot(ProjectDestination, bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(context.selected_objects)
+        return output_selection_poll(cls, context)
 
     def execute(self, context):
         try:
             path = export_godot(context, self.build_directory('Godot'))
         except (AttributeError, KeyError, OSError, RuntimeError, ValueError, struct.error) as error:
-            self.report({'ERROR'}, tr(str(error)))
+            game_assets.tool_report(self, context, tr(str(error)), 'ERROR')
             return {'CANCELLED'}
-        self.report({'INFO'}, tr('Godot asset saved: {path}', path=str(path)))
+        game_assets.tool_report(self, context, tr('Godot asset saved: {path}', path=str(path)))
         return {'FINISHED'}
 
 

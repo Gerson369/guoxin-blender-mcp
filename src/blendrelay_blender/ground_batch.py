@@ -307,24 +307,26 @@ class BR_OT_GroundSelected(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and context.scene is not None
+        if context.mode != 'OBJECT' or context.scene is None:
+            cls.poll_message_set(tr('Switch to Object Mode to use asset tools.'))
+            return False
+        return True
 
     def invoke(self, context, _event):
         area = assets.asset_viewport(context)
         if area is None:
-            self.report({'WARNING'}, tr('A 3D viewport is required for the placement preview.'))
+            assets.tool_report(self, context, tr('A 3D viewport is required for the placement preview.'), 'WARNING')
             return {'CANCELLED'}
         if self.choose_scope:
             self.scope = 'SELECTED' if selected_targets(context) else 'VISIBLE'
         self._scene = context.scene
         self.refresh_preview(context)
         if self._error and not self.choose_scope:
-            self.report({'WARNING'}, tr(self._error))
+            assets.tool_report(self, context, tr(self._error), 'WARNING')
             return {'CANCELLED'}
         batch = self._batch
         if not self.choose_scope and batch and not (batch.to_apply or batch.reasons or batch.protected):
-            self.report({'INFO'}, tr('The selected asset is already supported.') if batch.already
-                        else tr('Select at least one visible model to ground.'))
+            assets.tool_report(self, context, tr('The selected asset is already supported.'))
             return {'CANCELLED'}
         label = 'Smart Grounding' if self.choose_scope else (
             'Ground All Visible Assets' if self.all_models else
@@ -368,6 +370,9 @@ class BR_OT_GroundSelected(bpy.types.Operator):
             return
         try:
             targets, visible, ground = self.inputs(context)
+            if not targets:
+                raise ValueError('No editable assets were found in this scope.' if visible else
+                                 'Select at least one visible model to ground.')
             self._targets = targets
             self._batch = build_batch(context, targets, protect_connections=visible, ground=ground)
             self._matrices = tuple(obj.matrix_world.copy() for obj in targets)
@@ -432,7 +437,11 @@ class BR_OT_GroundSelected(bpy.types.Operator):
 
     def execute(self, context):
         self.cancel(context)
-        if not getattr(self, '_batch', None) or context.scene != self._scene or self._error:
+        if error := getattr(self, '_error', ''):
+            assets.tool_report(self, context, tr(error), 'WARNING')
+            return {'CANCELLED'}
+        if getattr(self, '_batch', None) is None or context.scene != self._scene:
+            assets.tool_report(self, context, tr('Open the grounding preview first.'), 'WARNING')
             return {'CANCELLED'}
         try:
             targets, visible, ground = self.inputs(context)
@@ -442,12 +451,12 @@ class BR_OT_GroundSelected(bpy.types.Operator):
                 raise ValueError('The ground changed after preview. Run the tool again.')
             moved = apply_batch(context, result) if result.to_apply else 0
         except (ReferenceError, RuntimeError, ValueError, TypeError) as error:
-            self.report({'WARNING'}, tr(str(error)))
+            assets.tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
         ground_review.publish(context, review_items(result), moved=moved, supported=result.already,
                               protected=result.kept)
-        if moved:
-            self.report({'INFO'}, tr('Grounded {count} independently', count=moved))
+        assets.tool_report(self, context, tr('Grounded {moved} · Already supported {supported} · Kept in place {protected}',
+                                              moved=moved, supported=result.already, protected=result.kept))
         return {'FINISHED'} if moved else {'CANCELLED'}
 
 

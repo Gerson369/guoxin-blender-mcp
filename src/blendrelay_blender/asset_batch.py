@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Batch selection and naming, and non-destructive export inspection."""
 
+from array import array
 from collections import Counter
 from dataclasses import dataclass
+from hashlib import blake2b
 import json
 from math import isfinite
 from pathlib import Path
@@ -21,6 +23,8 @@ _TRIANGLE_WARNING = 100_000
 _PIVOT_SOURCE = 'blendrelay_asset_pivot_source'
 _NUMBER_SUFFIX = re.compile(r'\.\d{3,}$')
 _UNSAFE_NAME = re.compile(r'[\x00-\x1f/\\:*?"<>|]')
+_GENERIC_MODEL = re.compile(
+    r'^(?:cube|sphere|icosphere|uv sphere|cone|cylinder|plane|circle|torus|mesh|suzanne|立方体|球体|平面|圆柱体)$', re.I)
 _reports = {}
 _AUDIT_SCOPES = (
     ('VISIBLE', 'Visible Assets', 'Inspect assets visible in this viewport'),
@@ -41,48 +45,141 @@ _ISSUE_FILTERS = (
 )
 
 
-def _selectable_objects(context):
-    objects = getattr(context, 'selectable_objects', None)
-    if objects is not None:
-        return tuple(objects)
-    return tuple(obj for obj in context.view_layer.objects
-                 if obj.visible_get(view_layer=context.view_layer) and not obj.hide_select)
-
-
 def _model_key(obj):
     if obj.instance_type == 'COLLECTION' and obj.instance_collection:
         return 'COLLECTION', obj.instance_collection
     if obj.type == 'EMPTY' and obj.get(game_assets.ROOT_KEY):
         keys = Counter(key for part in obj.children_recursive
-                       if part.data is not None and (key := _model_key(part)))
+                       if part.data is not None and not game_assets.is_generated_helper(part)
+                       and (key := _model_key(part)))
         return ('ASSEMBLY', frozenset(keys.items())) if keys else None
     if obj.type in {'MESH', 'CURVE', 'CURVES', 'SURFACE', 'FONT', 'META', 'POINTCLOUD', 'VOLUME'}:
         return obj.type, obj.data
     return None
 
 
+def _mesh_counts(obj):
+    mesh = obj.data
+    return tuple(len(items) for items in (mesh.vertices, mesh.edges, mesh.polygons, mesh.loops))
+
+
+def _mesh_shape(mesh, cache):
+    if mesh in cache:
+        return cache[mesh]
+    coords = array('f', [0]) * (len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get('co', coords)
+    if not coords or not all(isfinite(value) for value in coords):
+        cache[mesh] = None
+        return None
+    # Compare actual local shape, independent of pivot rebasing and world
+    # placement. Include connectivity so equal vertex counts do not match.
+    first = coords[:3]
+    offsets = array('d', (round(value - first[index % 3], 4) or 0.0
+                          for index, value in enumerate(coords)))
+    signature = blake2b(offsets.tobytes(), digest_size=16)
+    for sequence, attribute, size in ((mesh.edges, 'vertices', len(mesh.edges) * 2),
+                                      (mesh.loops, 'vertex_index', len(mesh.loops)),
+                                      (mesh.polygons, 'loop_total', len(mesh.polygons))):
+        if not size:
+            continue
+        values = array('i', [0]) * size
+        sequence.foreach_get(attribute, values)
+        signature.update(values.tobytes())
+    cache[mesh] = signature.digest()
+    return cache[mesh]
+
+
+def _render_meshes(root):
+    return tuple(obj for obj in root.children_recursive if obj.type == 'MESH'
+                 and obj.data and obj.data.vertices and not game_assets.is_generated_helper(obj))
+
+
+def _assembly_shape(root, meshes, cache):
+    inverse = root.matrix_world.inverted_safe()
+    entries = []
+    for part in meshes:
+        shape = _mesh_shape(part.data, cache)
+        if shape is None:
+            return None
+        relative = inverse @ part.matrix_world
+        transform = tuple(round(value, 3) for row in relative for value in row)
+        entries.append((shape, transform))
+    return Counter(entries) if entries else None
+
+
+def _part_family(obj):
+    stem = _NUMBER_SUFFIX.sub('', obj.name).strip().casefold()
+    if match := asset_selection.FENCE_PART.fullmatch(obj.name):
+        # A rail and a post can be members of the same fence, but they are
+        # separate model types even when each was made from an ordinary cube.
+        role = stem[len(match[1].casefold()):].strip(' ·_.-')
+        return 'FENCE', match[1].casefold(), 'RAIL' if role.startswith(('横杆', 'rail')) else 'POST'
+    return ('COPY', stem) if stem and not _GENERIC_MODEL.fullmatch(stem) else None
+
+
+def _similar_dimensions(first, second):
+    return all(abs(a - b) <= max(.002, max(a, b) * .30)
+               for a, b in zip(sorted(first.dimensions), sorted(second.dimensions)))
+
+
 def same_model_objects(context, seed):
     key = _model_key(seed)
     if key is None:
         return ()
-    return tuple(obj for obj in _selectable_objects(context) if _model_key(obj) == key)
+    selectable = game_assets.selectable_asset_objects(context)
+    if seed not in selectable:
+        return ()
+    cache = {}
+    meshes = _render_meshes(seed) if key[0] == 'ASSEMBLY' else ()
+    assembly_counts = Counter(map(_mesh_counts, meshes))
+    family = _part_family(seed) if seed.type == 'MESH' else None
+    counts = _mesh_counts(seed) if seed.type == 'MESH' else None
+    matches = []
+    for obj in selectable:
+        if obj.type != seed.type or (game_assets.is_generated_helper(obj) and not game_assets.is_generated_helper(seed)):
+            continue
+        other_family = _part_family(obj) if family and obj.type == 'MESH' else None
+        if family and other_family and family[0] == other_family[0] == 'FENCE' and family[2] != other_family[2]:
+            continue
+        if _model_key(obj) == key:
+            matches.append(obj)
+        elif counts is not None and obj.data and _mesh_counts(obj) == counts:
+            if family is not None and other_family == family and _similar_dimensions(seed, obj):
+                matches.append(obj)
+            elif (shape := _mesh_shape(seed.data, cache)) is not None and _mesh_shape(obj.data, cache) == shape:
+                matches.append(obj)
+        elif meshes and obj.get(game_assets.ROOT_KEY):
+            other_meshes = _render_meshes(obj)
+            if Counter(map(_mesh_counts, other_meshes)) == assembly_counts:
+                if (shape := _assembly_shape(seed, meshes, cache)) and _assembly_shape(obj, other_meshes, cache) == shape:
+                    matches.append(obj)
+    return tuple(matches)
 
 
 class BR_OT_SelectSameModel(bpy.types.Operator):
     bl_idname = 'blendrelay.select_same_model'
     bl_label = 'Select Same Model'
-    bl_description = 'Select visible objects sharing the active model or linked asset'
+    bl_description = 'Select visible copies and matching variants of the active model'
     bl_options = {'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and asset_selection.selection_seed(context) is not None
+        if context.mode != 'OBJECT':
+            cls.poll_message_set(tr('Switch to Object Mode to use asset tools.'))
+            return False
+        if asset_selection.selection_seed(context) is None:
+            cls.poll_message_set(tr('Select one model to find matching objects.'))
+            return False
+        return True
 
     def execute(self, context):
         seed = asset_selection.selection_seed(context)
+        if seed is None:
+            game_assets.tool_report(self, context, tr('Select one model to find matching objects.'), 'WARNING')
+            return {'CANCELLED'}
         candidates = same_model_objects(context, seed)
         if seed not in candidates or len(candidates) < 2:
-            self.report({'INFO'}, tr('No other visible objects share this model.'))
+            game_assets.tool_report(self, context, tr('No other visible matching model. Selection kept.'))
             return {'CANCELLED'}
         layer = context.view_layer
         for obj in context.selected_objects:
@@ -90,7 +187,7 @@ class BR_OT_SelectSameModel(bpy.types.Operator):
         for obj in candidates:
             obj.select_set(True, view_layer=layer)
         layer.objects.active = seed
-        self.report({'INFO'}, tr('Selected {count} matching models', count=len(candidates)))
+        game_assets.tool_report(self, context, tr('Selected {count} matching models', count=len(candidates)))
         return {'FINISHED'}
 
 
@@ -136,7 +233,12 @@ def rename_plan(objects, prefix, start, padding):
 def _rename_metadata(changes):
     metadata = []
     for obj in bpy.data.objects:
-        if obj.type != 'EMPTY' or not obj.get(game_assets.ROOT_KEY) or not obj.is_editable or obj.override_library:
+        if not obj.is_editable or obj.override_library:
+            continue
+        source = obj.get(asset_game_meshes.SOURCE_KEY)
+        if isinstance(source, str) and source in changes:
+            metadata.append((obj, asset_game_meshes.SOURCE_KEY, source, changes[source]))
+        if obj.type != 'EMPTY' or not obj.get(game_assets.ROOT_KEY):
             continue
         record = obj.get(game_assets.MEMBERS_KEY)
         if isinstance(record, str):
@@ -156,6 +258,8 @@ def _rename_metadata(changes):
 
 def apply_rename(plan):
     changes = [(obj, obj.name, name) for obj, name in plan if obj.name != name]
+    if not changes:
+        return 0
     metadata = _rename_metadata({old: new for _, old, new in changes})
     # Free all original names before assigning final names, including permutations.
     def assign(index):
@@ -193,7 +297,10 @@ class BR_OT_BatchRenameAssets(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(_editable_objects(context))
+        if context.mode != 'OBJECT' or not _editable_objects(context):
+            cls.poll_message_set(tr('Select editable objects to rename in Object Mode.'))
+            return False
+        return True
 
     def _plan(self, context):
         targets = getattr(self, '_targets', None)
@@ -210,8 +317,11 @@ class BR_OT_BatchRenameAssets(bpy.types.Operator):
         self._targets = _editable_objects(context)
         self._protected_count = sum(_is_collision(obj) for obj in _selected_objects(context))
         if not self.prefix:
-            source = asset_selection.selection_seed(context) or self._targets[0]
-            self.prefix = re.sub(r'[_. -]?\d+$', '', source.name).rstrip('_. -').encode('utf-8')[:52].decode('utf-8', 'ignore')
+            source = asset_selection.selection_seed(context)
+            if source not in self._targets:
+                source = self._targets[0]
+            prefix = re.sub(r'[_. -]?\d+$', '', source.name).rstrip('_. -') or source.name
+            self.prefix = prefix.encode('utf-8')[:52].decode('utf-8', 'ignore')
         return context.window_manager.invoke_props_dialog(
             self, width=440, title=tr(self.bl_label), confirm_text=tr('Rename Objects'), translate=False)
 
@@ -249,10 +359,12 @@ class BR_OT_BatchRenameAssets(bpy.types.Operator):
                 raise ValueError('The proposed names changed. Open the preview again.')
             count = apply_rename(plan)
         except (RuntimeError, ValueError, TypeError) as error:
-            self.report({'WARNING'}, tr(str(error)))
+            game_assets.tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
-        clear_reports()
-        self.report({'INFO'}, tr('Renamed {count} objects', count=count))
+        if count:
+            clear_reports()
+        message = tr('Renamed {count} objects', count=count) if count else tr('The objects already have these names.')
+        game_assets.tool_report(self, context, message)
         return {'FINISHED'}
 
 
@@ -438,16 +550,19 @@ class BR_OT_InspectExportReadiness(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(context.selected_objects)
+        if context.mode != 'OBJECT' or not context.selected_objects:
+            cls.poll_message_set(tr('Select one or more visible meshes or an asset root.'))
+            return False
+        return True
 
     def execute(self, context):
         try:
             report = inspect_export(context)
         except ValueError as error:
-            self.report({'INFO'}, tr(str(error)))
+            game_assets.tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
         _publish_report(context, report)
-        self.report({'INFO'}, tr('Export inspection found {count} items to review', count=len(report.issues)))
+        game_assets.tool_report(self, context, tr('Export inspection found {count} items to review', count=len(report.issues)))
         return {'FINISHED'}
 
 
@@ -465,11 +580,11 @@ class BR_OT_InspectAllAssets(bpy.types.Operator):
         try:
             report = inspect_export(context, scope=self.scope)
         except ValueError as error:
-            self.report({'INFO'}, tr(str(error)))
+            game_assets.tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
         _publish_report(context, report)
-        self.report({'INFO'}, tr('Inspected {assets} assets and found {count} items to review',
-                                 assets=report.assets, count=len(report.issues)))
+        game_assets.tool_report(self, context, tr('Inspected {assets} assets and found {count} items to review',
+                                               assets=report.assets, count=len(report.issues)))
         return {'FINISHED'}
 
 
@@ -512,7 +627,8 @@ class BR_OT_LocateExportIssue(bpy.types.Operator):
         obj = next((item for item in context.scene.objects if item.session_uid == target), None)
         area = game_assets.asset_viewport(context)
         if not obj or not area:
-            self.report({'INFO'}, tr('The reported object is hidden or no longer in this view. Run the check again.'))
+            game_assets.tool_report(
+                self, context, tr('The reported object is hidden or no longer in this view. Run the check again.'), 'WARNING')
             return {'CANCELLED'}
         layer = context.view_layer
         space = area.spaces.active
@@ -533,7 +649,7 @@ class BR_OT_LocateExportIssue(bpy.types.Operator):
         if view.view_perspective == 'CAMERA':
             view.view_perspective = 'PERSP'
         area.tag_redraw()
-        self.report({'INFO'}, tr('Framed the location of a hidden object.'))
+        game_assets.tool_report(self, context, tr('Framed the location of a hidden object.'))
         return {'FINISHED'}
 
 

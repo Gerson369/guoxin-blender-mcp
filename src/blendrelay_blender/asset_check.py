@@ -38,6 +38,7 @@ class Report:
     parts: int = 0
     stairs: int = 0
     pivot_offset_m: float | None = None
+    organized: bool = True
 
 
 
@@ -50,10 +51,18 @@ class RoadReport:
 _reports = {}
 
 
+def _member_names(root):
+    try:
+        names = json.loads(root.get(assets.MEMBERS_KEY, '[]'))
+    except (TypeError, ValueError):
+        return ()
+    return tuple(name for name in names if isinstance(name, str)) if isinstance(names, list) else ()
+
+
 def family_plan(context, root, members):
     # The original reference part is stored first. A roof makes a useful
     # replacement when the user removed that part from the assembly.
-    recorded = json.loads(root.get(assets.MEMBERS_KEY, '[]'))
+    recorded = _member_names(root)
     by_name = {obj.name: obj for obj in members}
     seed = by_name.get(recorded[0]) if recorded else None
     if seed is None:
@@ -153,10 +162,24 @@ def check_stair(obj, depsgraph, metres_per_unit):
     return Issue(obj.name, tr(message), detail, fix_stair=True)
 
 
+def _metres(scene):
+    units = scene.unit_settings
+    return max(units.scale_length, 1e-6) if units.system != 'NONE' else 1.0
+
+
+def _check_stairs(context, record, stairs):
+    depsgraph = context.evaluated_depsgraph_get()
+    units = _metres(context.scene)
+    record.stairs = len(stairs)
+    for obj in sorted(stairs, key=lambda stair: stair.name):
+        if issue := check_stair(obj, depsgraph, units):
+            record.issues.append(issue)
+
+
 def inspect(context, root):
     context.view_layer.update()
     scene = context.scene
-    units = max(scene.unit_settings.scale_length, 1e-6) if scene.unit_settings.system != 'NONE' else 1.0
+    units = _metres(scene)
     members = [obj for obj in root.children_recursive if obj.type == 'MESH' and not assets.is_generated_helper(obj)]
     record = Report(root.name, parts=len(members))
     if not members:
@@ -167,7 +190,7 @@ def inspect(context, root):
 
     # The original roster gives stronger evidence than nearby geometry. A
     # separately approved part which was later unparented can still be identified.
-    for name in json.loads(root.get(assets.MEMBERS_KEY, '[]')):
+    for name in _member_names(root):
         if obj := scene.objects.get(name):
             if obj not in member_set:
                 record.issues.append(Issue(name, tr('Recorded part is outside the asset hierarchy')))
@@ -205,20 +228,43 @@ def inspect(context, root):
                    offset=round(record.pivot_offset_m * 100, 1), foundation=foundation.object.name),
             ))
 
-    depsgraph = context.evaluated_depsgraph_get()
-    record.stairs = len(stairs)
-    for obj in sorted(stairs, key=lambda stair: stair.name):
-        issue = check_stair(obj, depsgraph, units)
-        if issue:
-            record.issues.append(issue)
+    _check_stairs(context, record, stairs)
+    return record
+
+
+def inspect_loose(context, seed):
+    """Check a mesh and its confirmed neighbors without creating an asset root."""
+    context.view_layer.update()
+    record = Report(seed.name, parts=1, organized=False)
+    family, role = assets.part_name(seed.name)
+    matches = []
+    if family and role and assets.eligible(seed) and not assets.OUTSIDE.search(seed.name):
+        plan = assets.infer(context, seed)
+        matches = [part.object for part in plan.members if part.object != seed]
+        if matches:
+            record.parts += len(matches)
+            record.issues.append(Issue(seed.name, tr('Matching parts are still separate objects'), review=True))
+        for candidate, reason in plan.review:
+            record.issues.append(Issue(candidate.object.name, tr('Confirm whether this nearby part belongs'),
+                                       tr(reason), review=True))
+    if not seed.data.polygons:
+        record.issues.append(Issue(seed.name, tr('This mesh has no faces to inspect'), review=True))
+    elif not matches and assets.mesh_can_recenter(seed):
+        evaluated = seed.evaluated_get(context.evaluated_depsgraph_get())
+        center = sum((Vector(corner) for corner in evaluated.bound_box), Vector((0, 0, 0))) / 8
+        record.pivot_offset_m = (seed.matrix_world.to_3x3() @ center).length * _metres(context.scene)
+        if record.pivot_offset_m > PIVOT_TOLERANCE_M:
+            record.issues.append(Issue(seed.name, tr('Model origin is offset from the mesh centre')))
+    _check_stairs(context, record, {obj for obj in (seed, *matches) if is_stair(obj)})
     return record
 
 
 def draw_report(layout, report):
-    layout.label(text=report.root, icon='OUTLINER_OB_EMPTY')
+    layout.label(text=report.root, icon='OUTLINER_OB_EMPTY' if report.organized else 'OBJECT_DATA')
     layout.label(text=tr('{parts} mesh parts · {stairs} stairs checked', parts=report.parts, stairs=report.stairs))
     if report.pivot_offset_m is not None:
-        layout.label(text=tr('Foundation pivot offset: {offset} cm', offset=round(report.pivot_offset_m * 100, 1)),
+        offset_label = 'Foundation pivot offset: {offset} cm' if report.organized else 'Model origin offset: {offset} cm'
+        layout.label(text=tr(offset_label, offset=round(report.pivot_offset_m * 100, 1)),
                      icon='CHECKMARK' if report.pivot_offset_m <= PIVOT_TOLERANCE_M else 'ERROR')
     if not report.issues:
         layout.label(text=tr('No issues found in these checks.'), icon='CHECKMARK')
@@ -261,7 +307,10 @@ def draw_latest(layout, context):
 def refresh_after_stair_fix(context):
     report = _reports.get(context.scene.as_pointer())
     if isinstance(report, Report) and (root := context.view_layer.objects.get(report.root)):
-        refresh_report(context, [root])
+        if report.organized:
+            refresh_report(context, [root])
+        else:
+            _reports[context.scene.as_pointer()] = inspect_loose(context, root)
 
 
 def refresh_after_road_fix(context):
@@ -279,7 +328,7 @@ def refresh_after_road_fix(context):
 def refresh_report(context, roots):
     scene_key = context.scene.as_pointer()
     report = _reports.get(scene_key)
-    if isinstance(report, Report):
+    if isinstance(report, Report) and report.organized:
         root = next((obj for obj in roots if obj.name == report.root), None)
         if root:
             _reports[scene_key] = inspect(context, root)
@@ -290,27 +339,40 @@ def refresh_report(context, roots):
 class BR_OT_CheckGameAsset(bpy.types.Operator):
     bl_idname = 'blendrelay.check_game_asset'
     bl_label = 'Check Game Asset'
-    bl_description = 'Check a game asset or inspect the seam between two selected road sections'
+    bl_description = 'Check the selected model, asset parts or the seam between two road sections'
 
     @classmethod
     def poll(cls, context):
-        from . import asset_road
-        return context.mode == 'OBJECT' and (bool(assets.asset_root(context.active_object))
-                                             or len(asset_road.selected_roads(context)) == 2)
+        from . import asset_road, asset_selection
+        if context.mode != 'OBJECT':
+            cls.poll_message_set(tr('Switch to Object Mode to use asset tools.'))
+            return False
+        seed = asset_selection.selection_seed(context)
+        if len(asset_road.selected_roads(context)) == 2 or (seed and (assets.asset_root(seed) or seed.type == 'MESH')):
+            return True
+        cls.poll_message_set(tr('Select a mesh, an organized asset, or two road sections to inspect.'))
+        return False
 
     def execute(self, context):
-        from . import asset_road
+        from . import asset_road, asset_selection
         roads = asset_road.selected_roads(context)
         if len(roads) == 2:
             report = RoadReport(tuple(obj.name for obj in roads), tuple(asset_road.inspect_selection(context)))
+            message = tr('Checked the selected road seam. See the report below.')
         else:
-            root = assets.asset_root(context.active_object)
-            if not root:
+            seed = asset_selection.selection_seed(context)
+            root = assets.asset_root(seed)
+            if root:
+                report = inspect(context, root)
+            elif seed and seed.type == 'MESH' and seed.data:
+                report = inspect_loose(context, seed)
+            else:
+                assets.tool_report(self, context, tr('Select a mesh, an organized asset, or two road sections to inspect.'),
+                                   'WARNING')
                 return {'CANCELLED'}
-            report = inspect(context, root)
+            message = tr('Asset check complete · {count} findings', count=len(report.issues))
         _reports[context.scene.as_pointer()] = report
-        if context.area:
-            context.area.tag_redraw()
+        assets.tool_report(self, context, message)
         return {'FINISHED'}
 
 
@@ -329,11 +391,17 @@ class BR_OT_LocateAssetIssue(bpy.types.Operator):
         obj = context.view_layer.objects.get(self.target)
         area = assets.asset_viewport(context)
         region = next((r for r in area.regions if r.type == 'WINDOW'), None) if area else None
-        if not obj or not region or not obj.visible_get(view_layer=context.view_layer):
-            self.report({'WARNING'}, tr('The reported object is hidden or no longer in this view. Run the check again.'))
+        if (not obj or not region or obj.hide_select
+                or not obj.visible_get(view_layer=context.view_layer, viewport=area.spaces.active)):
+            assets.tool_report(self, context,
+                               tr('The reported object is hidden or no longer in this view. Run the check again.'),
+                               'WARNING')
             return {'CANCELLED'}
-        assets.select_object(context, obj)
         with context.temp_override(area=area, region=region):
+            if obj not in bpy.context.selectable_objects:
+                assets.tool_report(self, context, tr('The reported object is not selectable in this viewport.'), 'WARNING')
+                return {'CANCELLED'}
+            assets.select_object(bpy.context, obj)
             bpy.ops.view3d.view_selected(use_all_regions=False)
         area.tag_redraw()
         return {'FINISHED'}

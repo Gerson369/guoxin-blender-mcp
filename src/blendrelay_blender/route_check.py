@@ -406,14 +406,14 @@ def _run(operator, context, points, road_name='', road_material=None):
     try:
         review = _store_review(context, points, road_name, road_material)
     except (RuntimeError, ValueError) as error:
-        operator.report({'WARNING'}, tr(str(error)))
+        game_assets.tool_report(operator, context, tr(str(error)), 'WARNING')
         return {'CANCELLED'}
     count = len(review.result.issues)
     if any(issue.obstacle for issue in review.result.issues):
         _preview_detour(context, review)
-    operator.report({'WARNING' if count and review.detour is None else 'INFO'},
-                    tr('Detour preview ready') if review.detour is not None else
-                    tr('Found {count} route issues', count=count) if count else tr('No route issues found in this check.'))
+    message = (tr('Detour preview ready') if review.detour is not None else
+               tr('Found {count} route issues', count=count) if count else tr('No route issues found in this check.'))
+    game_assets.tool_report(operator, context, message, 'WARNING' if count and review.detour is None else 'INFO')
     return {'FINISHED'}
 
 
@@ -441,19 +441,38 @@ def _preview_detour(context, review):
     return review.detour is not None
 
 
+def _route_action_context(operator, context, *, recheck=False):
+    if context.mode != 'OBJECT':
+        game_assets.tool_report(operator, context, tr('Switch to Object Mode to check a road.'), 'WARNING')
+        return None
+    area, region = _viewport(context)
+    if not region:
+        game_assets.tool_report(operator, context, tr('Open a 3D viewport to check a road.'), 'WARNING')
+        return None
+    review = _reports.get(_key(context))
+    if review is None:
+        game_assets.tool_report(operator, context, tr('Pick the start and end to check this road.'), 'WARNING')
+        return None
+    if not recheck and review.limits != _limits(context.scene):
+        game_assets.tool_report(operator, context, tr('Character limits changed. Recheck the route.'), 'WARNING')
+        return None
+    return review, area, region
+
+
 class BR_OT_PreviewRoadDetour(bpy.types.Operator):
     bl_idname = 'blendrelay.preview_road_detour'
     bl_label = 'Preview Automatic Road Detour'
     bl_description = 'Find a walkable bend around the blockage and show the replacement road segment'
 
     def execute(self, context):
-        review = _reports.get(_key(context))
-        area, region = _viewport(context)
-        if not review or not region or review.limits != _limits(context.scene):
+        inputs = _route_action_context(self, context)
+        if inputs is None:
             return {'CANCELLED'}
+        review, area, region = inputs
         with context.temp_override(area=area, region=region):
             success = _preview_detour(context, review)
-        self.report({'INFO'} if success else {'WARNING'}, tr('Detour preview ready' if success else review.detour_note))
+        game_assets.tool_report(self, context, tr('Detour preview ready' if success else review.detour_note),
+                                'INFO' if success else 'WARNING')
         return {'FINISHED'} if success else {'CANCELLED'}
 
 
@@ -464,23 +483,23 @@ class BR_OT_ApplyRoadDetour(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        review = _reports.get(_key(context))
-        area, region = _viewport(context)
-        if not review or not review.detour or not region:
+        inputs = _route_action_context(self, context)
+        if inputs is None:
             return {'CANCELLED'}
-        if review.limits != _limits(context.scene):
-            self.report({'WARNING'}, tr('Character limits changed. Recheck the route.'))
+        review, area, region = inputs
+        if review.detour is None:
+            game_assets.tool_report(self, context, tr('Recheck the route before applying this detour.'), 'WARNING')
             return {'CANCELLED'}
         with context.temp_override(area=area, region=region):
             try:
                 updated = _apply_detour(context, review)
             except (ReferenceError, RuntimeError, ValueError) as error:
-                self.report({'WARNING'}, tr(str(error)))
+                game_assets.tool_report(self, context, tr(str(error)), 'WARNING')
                 return {'CANCELLED'}
         _reports[_key(context)] = updated
         _redraw(context)
-        self.report({'INFO'}, tr('Detour saved on the existing road.' if updated.used_existing_road
-                                 else 'Road detour built and checked.'))
+        game_assets.tool_report(self, context, tr('Detour saved on the existing road.' if updated.used_existing_road
+                                                  else 'Road detour built and checked.'))
         return {'FINISHED'}
 
 
@@ -581,25 +600,25 @@ class BR_OT_AdjustRouteObstacle(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        review = _reports.get(_key(context))
-        area, region = _viewport(context)
-        if not review or not region or review.limits != _limits(context.scene):
+        inputs = _route_action_context(self, context)
+        if inputs is None:
             return {'CANCELLED'}
+        review, area, region = inputs
         issue = _obstacle_issue(review)
         if issue is None:
-            self.report({'WARNING'}, tr('Choose a blocked location before moving an obstacle.'))
+            game_assets.tool_report(self, context, tr('Choose a blocked location before moving an obstacle.'), 'WARNING')
             return {'CANCELLED'}
         with context.temp_override(area=area, region=region):
             try:
                 moved = route_obstacle.relocate(context, review.points, issue, review.limits)
             except (ReferenceError, RuntimeError, ValueError) as error:
-                self.report({'WARNING'}, tr(str(error)))
+                game_assets.tool_report(self, context, tr(str(error)), 'WARNING')
                 return {'CANCELLED'}
         _reports[_key(context)] = Review(review.points, review.limits, moved.result, road=review.road,
                                          road_material=review.road_material)
         _redraw(context)
-        self.report({'INFO'}, tr('Moved {name} by {distance:.2f} m and rechecked the original route.',
-                                 name=moved.name, distance=moved.distance_m))
+        game_assets.tool_report(self, context, tr('Moved {name} by {distance:.2f} m and rechecked the original route.',
+                                                 name=moved.name, distance=moved.distance_m))
         return {'FINISHED'}
 
 
@@ -609,12 +628,12 @@ class BR_OT_RecheckRoute(bpy.types.Operator):
     bl_description = 'Inspect the same picked points against the current scene and character limits'
 
     def execute(self, context):
-        review = _reports.get(_key(context))
-        area, region = _viewport(context)
-        if review and region:
-            with context.temp_override(area=area, region=region):
-                return _run(self, context, review.points, review.road, review.road_material)
-        return {'CANCELLED'}
+        inputs = _route_action_context(self, context, recheck=True)
+        if inputs is None:
+            return {'CANCELLED'}
+        review, area, region = inputs
+        with context.temp_override(area=area, region=region):
+            return _run(self, context, review.points, review.road, review.road_material)
 
 
 class BR_OT_RouteReportAction(bpy.types.Operator):

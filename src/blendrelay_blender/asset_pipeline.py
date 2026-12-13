@@ -10,7 +10,7 @@ import tempfile
 
 import bpy
 
-from . import asset_delivery
+from . import asset_delivery, game_assets
 from .localization import tr
 
 
@@ -145,8 +145,17 @@ class BR_OT_UpdateAssetGodot(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return (context.mode == 'OBJECT' and context.scene.is_editable
-                and bool(context.selected_objects))
+        if not asset_delivery.output_selection_poll(cls, context):
+            return False
+        active = context.view_layer.objects.active
+        if (active is not None and active in context.selected_objects
+                and active.type in asset_delivery.NON_ASSET_TYPES):
+            cls.poll_message_set(tr('Select an asset or an object to export.'))
+            return False
+        if not context.scene.is_editable:
+            cls.poll_message_set(tr('The scene must be editable to bind a Godot asset.'))
+            return False
+        return True
 
     def invoke(self, context, _event):
         try:
@@ -154,7 +163,7 @@ class BR_OT_UpdateAssetGodot(bpy.types.Operator):
             source = source_identity()
             binding = find_binding(context.scene, anchor, source)
         except (ValueError, OSError) as error:
-            self.report({'ERROR'}, tr(str(error)))
+            game_assets.tool_report(self, context, tr(str(error)), 'ERROR')
             return {'CANCELLED'}
         if binding and Path(binding.target).is_file() and not self.choose_file:
             self.filepath = binding.target
@@ -184,10 +193,10 @@ class BR_OT_UpdateAssetGodot(bpy.types.Operator):
                 binding.source = source
             binding.target = str(destination)
         except (AttributeError, KeyError, OSError, RuntimeError, ValueError, struct.error) as error:
-            self.report({'ERROR'}, tr(str(error)))
+            game_assets.tool_report(self, context, tr(str(error)), 'ERROR')
             return {'CANCELLED'}
-        self.report({'INFO'}, tr('Godot GLB updated on disk: {filename}. Previous version: {backup}',
-                                 filename=destination.name, backup=backup.name))
+        game_assets.tool_report(self, context, tr('Godot GLB updated on disk: {filename}. Previous version: {backup}',
+                                                 filename=destination.name, backup=backup.name))
         return {'FINISHED'}
 
 
@@ -198,23 +207,23 @@ class BR_OT_PublishBlenderAsset(asset_delivery.ProjectDestination, bpy.types.Ope
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(context.selected_objects)
+        return asset_delivery.output_selection_poll(cls, context, 'Select an asset to save to the library.')
 
     def execute(self, context):
         try:
             path = publish_collection(context, self.build_directory('BlendRelay Asset Library'))
-        except (OSError, RuntimeError, ValueError) as error:
-            self.report({'ERROR'}, tr(str(error)))
+        except (AttributeError, OSError, RuntimeError, ValueError) as error:
+            game_assets.tool_report(self, context, tr(str(error)), 'ERROR')
             return {'CANCELLED'}
         try:
             linked = add_native_asset_library(context, path.parent)
         except (OSError, RuntimeError, ValueError):
             linked = False
         if linked:
-            self.report({'INFO'}, tr('Reusable Blender asset saved: {path}', path=str(path)))
+            game_assets.tool_report(self, context, tr('Reusable Blender asset saved: {path}', path=str(path)))
         else:
-            self.report({'WARNING'}, tr('Asset saved: {path}. Add its folder in Blender Asset Libraries.',
-                                        path=str(path)))
+            game_assets.tool_report(self, context, tr('Asset saved: {path}. Add its folder in Blender Asset Libraries.',
+                                                     path=str(path)), 'WARNING')
         return {'FINISHED'}
 
 

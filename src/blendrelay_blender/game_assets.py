@@ -35,6 +35,7 @@ ROLE_BY_TERM = {word: role for role, terms in ROLES.items() for word in terms}
 OUTSIDE = re.compile(r'接路|小径|坡道|河岸|地形|树林|水面|碎岩|岩石|石桥|道路|篱笆|'
                      r'\b(?:path|road|terrain|water|tree|rock|bridge|fence)\b', re.IGNORECASE)
 OUTLINE_EDGES = [(i, j) for i in range(8) for j in range(i + 1, 8) if (i ^ j) in (1, 2, 4)]
+_tool_feedback = {}
 
 
 @dataclass
@@ -193,7 +194,7 @@ def move_root_origin(root, point, view_layer):
 def mesh_can_recenter(obj):
     return (obj.type == 'MESH' and obj.data is not None and len(obj.data.vertices) > 0
             and obj.library is None and obj.override_library is None
-            and not obj.constraints and not obj.animation_data and not obj.rigid_body
+            and not obj.constraints and not obj.animation_data and not obj.rigid_body and not any(obj.lock_location)
             and (obj.parent is None or obj.parent_type == 'OBJECT')
             and all(child.parent_type == 'OBJECT' for child in obj.children)
             and all(modifier.type in RECENTER_MODIFIERS for modifier in obj.modifiers)
@@ -291,9 +292,56 @@ def asset_viewport(context):
                key=lambda item: item.width * item.height, default=None) if screen else None
 
 
+def selectable_asset_objects(context):
+    area = asset_viewport(context)
+    if area and getattr(context, 'area', None) != area:
+        region = next((item for item in area.regions if item.type == 'WINDOW'), None)
+        if region:
+            with context.temp_override(area=area, region=region):
+                return tuple(bpy.context.selectable_objects)
+    objects = getattr(context, 'selectable_objects', None)
+    if objects is not None:
+        return tuple(objects)
+    return tuple(obj for obj in context.view_layer.objects
+                 if obj.visible_get(view_layer=context.view_layer) and not obj.hide_select)
+
+
 def redraw_review(_item, context):
     if area := asset_viewport(context):
         area.tag_redraw()
+
+
+def tool_report(operator, context, message, level='INFO'):
+    """Keep the last result next to the tools, even after Blender's report fades."""
+    operator.report({level}, message)
+    scene = getattr(context, 'scene', None)
+    if scene is not None:
+        _tool_feedback[scene.as_pointer()] = (level, message)
+    screen = getattr(context, 'screen', None)
+    if screen:
+        for area in screen.areas:
+            if area.type in {'VIEW_3D', 'NODE_EDITOR'}:
+                area.tag_redraw()
+
+
+@bpy.app.handlers.persistent
+def _clear_tool_feedback(*_):
+    _tool_feedback.clear()
+
+
+def _draw_tool_feedback(layout, context):
+    entry = _tool_feedback.get(context.scene.as_pointer())
+    if entry is None:
+        return
+    from . import ai_editor
+    level, message = entry
+    scale = ai_editor._ui_scale()
+    width = max(100 * scale, context.region.width - 52 * scale)
+    lines = ai_editor._wrap(message, width, 11.5 * scale)
+    box = layout.box()
+    box.label(text=tr('Last Tool Result'), icon='ERROR' if level in {'ERROR', 'WARNING'} else 'INFO')
+    for line in lines:
+        box.label(text=line)
 
 
 class BR_PG_AssetReview(bpy.types.PropertyGroup):
@@ -354,7 +402,13 @@ class BR_OT_OrganizeGameAsset(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return bool(context.mode == 'OBJECT' and obj and (obj.type == 'MESH' or asset_root(obj)))
+        if context.mode != 'OBJECT':
+            cls.poll_message_set(tr('Switch to Object Mode to use asset tools.'))
+            return False
+        if not obj or not (obj.type == 'MESH' or asset_root(obj)):
+            cls.poll_message_set(tr('Select a loose, editable mesh in Object Mode.'))
+            return False
+        return True
 
     def invoke(self, context, _event):
         global _preview
@@ -362,11 +416,12 @@ class BR_OT_OrganizeGameAsset(bpy.types.Operator):
         root = asset_root(seed)
         if root:
             select_object(context, root)
+            tool_report(self, context, tr('This model is already organized. The asset root is selected.'))
             return {'FINISHED'}
         try:
             plan = infer(context, seed)
         except ValueError as error:
-            self.report({'WARNING'}, tr(str(error)))
+            tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
         self.seed_name = seed.name
         self.review.clear()
@@ -406,23 +461,25 @@ class BR_OT_OrganizeGameAsset(bpy.types.Operator):
         finish_preview(context)
         seed = context.view_layer.objects.get(self.seed_name) if self.seed_name else context.active_object
         if not seed:
+            tool_report(self, context, tr('Select a loose, editable mesh in Object Mode.'), 'WARNING')
             return {'CANCELLED'}
         root = asset_root(seed)
         if root:
             select_object(context, root)
+            tool_report(self, context, tr('This model is already organized. The asset root is selected.'))
             return {'FINISHED'}
         try:
             plan = infer(context, seed)
             approved = {row.object_name for row in self.review if row.include}
             if plan.review and (not self.reviewed or set(row.object_name for row in self.review) !=
                                 {candidate.object.name for candidate, _ in plan.review}):
-                self.report({'WARNING'}, tr('Open the asset organizer to review uncertain parts.'))
+                tool_report(self, context, tr('Open the asset organizer to review uncertain parts.'), 'WARNING')
                 return {'CANCELLED'}
             root = organize(context, plan, approved)
         except (ValueError, RuntimeError) as error:
-            self.report({'WARNING'}, tr(str(error)))
+            tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
-        self.report({'INFO'}, tr('Organized {count} parts. The asset root is selected.', count=len(root.children)))
+        tool_report(self, context, tr('Organized {count} parts. The asset root is selected.', count=len(root.children)))
         return {'FINISHED'}
 
     def cancel(self, context):
@@ -437,14 +494,25 @@ class BR_OT_UnpackGameAsset(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(asset_root(context.active_object))
+        if context.mode != 'OBJECT':
+            cls.poll_message_set(tr('Switch to Object Mode to use asset tools.'))
+            return False
+        if not asset_root(context.active_object):
+            cls.poll_message_set(tr('Select an organized asset to restore its individual parts.'))
+            return False
+        return True
 
     def execute(self, context):
         try:
-            dissolve(context, asset_root(context.active_object))
+            root = asset_root(context.active_object)
+            if not root:
+                raise ValueError('Select an organized asset to restore its individual parts.')
+            name = root.name
+            dissolve(context, root)
         except (ValueError, RuntimeError) as error:
-            self.report({'WARNING'}, tr(str(error)))
+            tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
+        tool_report(self, context, tr('Ungrouped {name}. The parts kept their positions.', name=name))
         return {'FINISHED'}
 
 
@@ -464,7 +532,10 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and context.scene is not None
+        if context.mode != 'OBJECT':
+            cls.poll_message_set(tr('Switch to Object Mode to use asset tools.'))
+            return False
+        return context.scene is not None
 
     def execute(self, context):
         from . import asset_check
@@ -473,29 +544,34 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
         view.update()
         source = context.scene.objects if self.all_models else context.selected_objects
         if not source:
-            self.report({'WARNING'}, tr('Select a model to set its center cursor.'))
+            tool_report(self, context, tr('Select a model to set its center cursor.'), 'WARNING')
             return {'CANCELLED'}
         objects = dict.fromkeys(asset_root(obj) or obj for obj in source
                                 if not is_generated_helper(obj)
                                 and (not self.all_models or obj.type == 'MESH' or obj.get(ROOT_KEY)))
         roots, processed = [], set()
-        changed = centered = protected = skipped = 0
+        changed = centered = protected = skipped = bounds_used = 0
         converted = {}
         depsgraph = context.evaluated_depsgraph_get()
         for obj in objects:
             if obj.get(ROOT_KEY):
                 if (obj.name not in view.objects or obj.parent or obj.constraints or obj.animation_data
                         or obj.library or obj.override_library
+                        or any(obj.lock_location)
                         or abs(obj.matrix_world.to_3x3().determinant()) < 1e-12):
                     skipped += 1
                     continue
                 members = tuple(child for child in obj.children_recursive
                                 if child.type == 'MESH' and not is_generated_helper(child))
-                foundation = find_foundation(obj, members)
-                if not foundation:
+                if not members:
                     skipped += 1
                     continue
-                point = foundation_center(foundation, obj.matrix_world)
+                foundation = find_foundation(obj, members)
+                if foundation:
+                    point = foundation_center(foundation, obj.matrix_world)
+                else:
+                    point = pivot_location([part(child) for child in members], None)
+                    bounds_used += 1
                 roots.append(obj)
                 processed.add(obj)
                 if (point - obj.matrix_world.translation).length <= ORIGIN_TOLERANCE:
@@ -520,7 +596,7 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
             changed += 1
 
         if not processed:
-            self.report({'WARNING'}, tr('No safe origin could be inferred for the selection.'))
+            tool_report(self, context, tr('No safe origin could be inferred for the selection.'), 'WARNING')
             return {'CANCELLED'}
         view.update()
         active = view.objects.active
@@ -540,7 +616,9 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
                      changed=changed, centred=centered, skipped=skipped)
         if protected:
             message += ' · ' + tr('Door/window pivots kept: {count}', count=protected)
-        self.report({'INFO' if not skipped else 'WARNING'}, message)
+        if bounds_used:
+            message += ' · ' + tr('Used the bottom centre of the model for {count} assets', count=bounds_used)
+        tool_report(self, context, message, 'WARNING' if skipped else 'INFO')
         return {'FINISHED'}
 
 
@@ -607,7 +685,7 @@ def draw_context_menu(self, context):
 
 class BR_PT_GameAsset(bpy.types.Panel):
     bl_idname = 'BR_PT_game_asset'
-    bl_label = 'Game Asset'
+    bl_label = 'One-Click Tools'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'BlendRelay'
@@ -620,6 +698,11 @@ class BR_PT_GameAsset(bpy.types.Panel):
 
     def draw(self, context):
         self.layout.operator_context = 'INVOKE_DEFAULT'
+        _draw_tool_feedback(self.layout, context)
+        if context.mode != 'OBJECT':
+            self.layout.label(text=tr('Switch to Object Mode to use asset tools.'), icon='INFO')
+        elif not getattr(context, 'selected_objects', None):
+            self.layout.label(text=tr('Select an object to use tools for the current selection.'), icon='INFO')
         self.layout.prop(context.scene, 'blendrelay_select_whole_asset', text=tr('Click to select whole asset'))
         draw_actions(self.layout, context, in_panel=True)
 
@@ -633,6 +716,8 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.VIEW3D_MT_object_context_menu.append(draw_context_menu)
     bpy.app.handlers.load_pre.append(stop_preview)
+    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        handlers.append(_clear_tool_feedback)
     asset_selection.register()
 
 
@@ -641,6 +726,9 @@ def unregister():
     asset_selection.unregister()
     stop_preview()
     bpy.app.handlers.load_pre.remove(stop_preview)
+    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        handlers.remove(_clear_tool_feedback)
+    _clear_tool_feedback()
     bpy.types.VIEW3D_MT_object_context_menu.remove(draw_context_menu)
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

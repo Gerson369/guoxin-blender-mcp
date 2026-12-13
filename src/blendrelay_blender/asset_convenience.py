@@ -44,12 +44,19 @@ class BR_OT_IsolateGameAsset(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and game_assets.asset_viewport(context) is not None
+        if context.mode != 'OBJECT':
+            cls.poll_message_set(tr('Switch to Object Mode to use asset tools.'))
+            return False
+        if game_assets.asset_viewport(context) is None:
+            cls.poll_message_set(tr('Open a 3D viewport to isolate a model.'))
+            return False
+        return True
 
     def execute(self, context):
         area = game_assets.asset_viewport(context)
         region = next((r for r in area.regions if r.type == 'WINDOW'), None)
         if region is None:
+            game_assets.tool_report(self, context, tr('Open a 3D viewport to isolate a model.'), 'WARNING')
             return {'CANCELLED'}
         with context.temp_override(area=area, region=region):
             view = context.view_layer
@@ -57,13 +64,17 @@ class BR_OT_IsolateGameAsset(bpy.types.Operator):
             key = (context.screen.as_pointer(), space.as_pointer())
             if space.local_view:
                 result = bpy.ops.view3d.localview(frame_selected=False)
-                if 'FINISHED' in result and (saved := _isolated_views.pop(key, None)):
-                    _restore_view(space, saved)
-                    area.tag_redraw()
+                if 'FINISHED' in result:
+                    if saved := _isolated_views.pop(key, None):
+                        _restore_view(space, saved)
+                        area.tag_redraw()
+                    game_assets.tool_report(self, context, tr('Restored the full viewport.'))
+                else:
+                    game_assets.tool_report(self, context, tr('The viewport could not change isolation.'), 'WARNING')
                 return result
             initial = set(context.selected_objects)
             if not initial:
-                self.report({'INFO'}, tr('Select an object or asset to isolate.'))
+                game_assets.tool_report(self, context, tr('Select an object or asset to isolate.'))
                 return {'CANCELLED'}
             selectable = set(context.selectable_objects)
             targets = set(initial)
@@ -83,6 +94,9 @@ class BR_OT_IsolateGameAsset(bpy.types.Operator):
                 result = bpy.ops.view3d.localview(frame_selected=True)
                 if 'FINISHED' in result:
                     _isolated_views[key] = saved
+                    game_assets.tool_report(self, context, tr('Showing {count} selected asset objects', count=len(targets)))
+                else:
+                    game_assets.tool_report(self, context, tr('The viewport could not change isolation.'), 'WARNING')
                 return result
             finally:
                 for obj in added:
@@ -187,7 +201,13 @@ class BR_OT_ReplaceGameProps(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(getattr(context, 'selected_objects', ()))
+        if context.mode != 'OBJECT':
+            cls.poll_message_set(tr('Switch to Object Mode to use asset tools.'))
+            return False
+        if not any(_replaceable(obj) for obj in getattr(context, 'selected_objects', ())):
+            cls.poll_message_set(tr('Select an editable mesh prop to replace.'))
+            return False
+        return True
 
     def targets(self, context):
         selected = self._selection if hasattr(self, '_selection') else tuple(context.selected_objects)
@@ -242,17 +262,17 @@ class BR_OT_ReplaceGameProps(bpy.types.Operator):
         source = context.scene.objects.get(self.source_name)
         targets, skipped = self.targets(context)
         if not _static_source(source) or not targets:
-            self.report({'WARNING'}, tr('Choose a replacement and at least one editable mesh prop.'))
+            game_assets.tool_report(self, context, tr('Choose a replacement and at least one editable mesh prop.'), 'WARNING')
             return {'CANCELLED'}
         try:
             replace_meshes(context, source, targets)
         except (RuntimeError, ValueError, TypeError) as error:
-            self.report({'WARNING'}, tr('Could not replace the selected props.') + ' ' + str(error))
+            game_assets.tool_report(self, context, tr('Could not replace the selected props.') + ' ' + str(error), 'WARNING')
             return {'CANCELLED'}
         message = tr('Replaced {count} props', count=len(targets))
         if skipped:
             message += ' · ' + tr('{count} objects skipped', count=skipped)
-        self.report({'INFO'}, message)
+        game_assets.tool_report(self, context, message)
         return {'FINISHED'}
 
 

@@ -15,6 +15,7 @@ from . import game_assets
 from .localization import tr
 
 MESH_KIND = game_assets.GENERATED_MESH_KIND
+SOURCE_KEY = 'blendrelay_generated_from'
 LOD_COLLECTION = 'BlendRelay LOD'
 MAX_SOURCES = 120
 MAX_TRIANGLES = 500_000
@@ -414,7 +415,7 @@ def create_helpers(context, prepared, *, ratio=.45):
             created.append(obj)
             obj.data.name = name
             obj[MESH_KIND] = 'LOD' if result.kind == 'LOD' else 'COLLISION'
-            obj['blendrelay_generated_from'] = source.name
+            obj[SOURCE_KEY] = source.name
             obj.display_type = 'WIRE'
             obj.hide_render = True
             destination.objects.link(obj)
@@ -492,7 +493,10 @@ class _GenerateMesh:
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(getattr(context, 'selected_objects', ()))
+        if context.mode != 'OBJECT' or not getattr(context, 'selected_objects', ()):
+            cls.poll_message_set(tr('Select one or more visible meshes or an asset root.'))
+            return False
+        return True
 
     def _smart_lod(self):
         # Previously saved scripts may supply only a triangle ratio.
@@ -503,10 +507,20 @@ class _GenerateMesh:
         expand = self._smart_lod() if self.is_lod else self.mode == 'AUTO'
         return selected_meshes(context, selection=getattr(self, '_source_refs', None), expand_parts=expand)
 
-    def _prepare(self, context):
+    def _prepare(self, context, sources):
         if self.is_lod:
-            return prepare(context, self._selected(context), ratio=self.ratio, smart=self._smart_lod())
-        return prepare(context, self._selected(context), mode=self.mode, include_doors=self.include_doors)
+            return prepare(context, sources, ratio=self.ratio, smart=self._smart_lod())
+        return prepare(context, sources, mode=self.mode, include_doors=self.include_doors)
+
+    def _empty_result_message(self, sources):
+        if self.is_lod and self._smart_lod():
+            return tr('Smart LOD found no mesh it could simplify safely. The originals are unchanged.')
+        if not self.is_lod and sources and all(
+            any(child.get(MESH_KIND) == 'COLLISION' for child in source.children)
+            for source in sources
+        ):
+            return tr('The selected meshes already have generated collision.')
+        return tr('No eligible mesh could be generated.')
 
     def _refresh_preview(self, context):
         self._lines = []
@@ -514,8 +528,11 @@ class _GenerateMesh:
         self._warning = ''
         prepared = ()
         try:
-            prepared, self._skipped = self._prepare(context)
+            sources = self._selected(context)
+            prepared, self._skipped = self._prepare(context, sources)
             self._count = len(prepared)
+            if not self._count:
+                self._warning = self._empty_result_message(sources)
             self._old = sum(result.original_triangles for result in prepared)
             self._new = sum(result.triangles for result in prepared)
             self._lines = _preview_lines(prepared)
@@ -528,7 +545,7 @@ class _GenerateMesh:
         global _preview_handle, _preview_owner
         self._source_refs = tuple(context.selected_objects)
         if not self._selected(context):
-            self.report({'WARNING'}, tr('Select one or more visible meshes or an asset root.'))
+            game_assets.tool_report(self, context, tr('Select one or more visible meshes or an asset root.'), 'WARNING')
             return {'CANCELLED'}
         stop_preview()
         self._refresh_preview(context)
@@ -561,20 +578,24 @@ class _GenerateMesh:
         self.cancel(context)
         prepared = ()
         try:
-            prepared, _ = self._prepare(context)
+            sources = self._selected(context)
+            prepared, skipped = self._prepare(context, sources)
             if not prepared:
-                self.report({'WARNING'}, tr('No eligible mesh could be generated.'))
+                game_assets.tool_report(self, context, self._empty_result_message(sources), 'WARNING')
                 return {'CANCELLED'}
             if self.is_lod:
                 generated = create_helpers(context, prepared, ratio=None if self._smart_lod() else self.ratio)
             else:
                 generated = create_helpers(context, prepared)
         except (RuntimeError, ValueError, TypeError, ReferenceError) as error:
-            self.report({'ERROR'}, str(error))
+            game_assets.tool_report(self, context, str(error), 'ERROR')
             return {'CANCELLED'}
         finally:
             _remove_prepared(prepared)
-        self.report({'INFO'}, tr('Generated {count} meshes', count=len(generated)))
+        message = tr('Generated {count} meshes', count=len(generated))
+        if skipped:
+            message += ' · ' + tr('{count} objects skipped', count=skipped)
+        game_assets.tool_report(self, context, message)
         return {'FINISHED'}
 
 

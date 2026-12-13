@@ -24,7 +24,7 @@ def reference_targets(context):
     area = game_assets.asset_viewport(context)
     space = area.spaces.active if area else None
     visible = {obj for obj in objects if obj.visible_get(view_layer=context.view_layer, viewport=space)
-               and obj.get(game_assets.GENERATED_MESH_KIND) != 'COLLISION'
+               and not game_assets.is_generated_helper(obj)
                and not obj.name.casefold().endswith(COLLISION_SUFFIXES)}
     if not visible:
         raise ValueError('Select visible geometry for the reference views.')
@@ -162,16 +162,25 @@ class BR_OT_GenerateAssetViews(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(getattr(context, 'selected_objects', ()))
+        return asset_delivery.output_selection_poll(cls, context, 'Select visible geometry for the reference views.')
 
     def execute(self, context):
         try:
             images = render_reference_views(context, _output_root(context))
-            added, _ = bridge_ui.add_reference_images(context, images)
         except (ValueError, RuntimeError, OSError) as error:
-            self.report({'WARNING'}, tr(str(error)))
+            game_assets.tool_report(self, context, tr(str(error)), 'WARNING')
             return {'CANCELLED'}
-        self.report({'INFO'}, tr('Added {count} reference views to the chat draft.', count=added))
+        added = 0
+        if context.scene.is_editable:
+            try:
+                added, _ = bridge_ui.add_reference_images(context, images)
+            except (AttributeError, RuntimeError, OSError, TypeError):
+                pass  # The three PNGs are usable even if the draft could not be changed.
+        if added == len(images):
+            game_assets.tool_report(self, context, tr('Added {count} reference views to the chat draft.', count=added))
+        else:
+            game_assets.tool_report(self, context, tr('Reference views saved: {path}. Attached {count} of {total}.',
+                                                     path=str(images[0].parent), count=added, total=len(images)), 'WARNING')
         return {'FINISHED'}
 
 

@@ -14,11 +14,15 @@ _listeners = {}
 
 
 def selection_seed(context):
+    area = getattr(context, 'area', None)
     active = context.view_layer.objects.active
-    if context.area and context.area.type == 'OUTLINER':
+    if area and area.type == 'OUTLINER':
         selected = [item for item in getattr(context, 'selected_ids', ()) if isinstance(item, bpy.types.Object)]
         return active if active in selected else next(iter(selected), None)
-    return active if active and active.select_get(view_layer=context.view_layer) else None
+    if active and active.select_get(view_layer=context.view_layer):
+        return active
+    selected = getattr(context, 'selected_objects', ()) or ()
+    return selected[0] if len(selected) == 1 else None
 
 
 # Preserve the run number. Blender adds the final .001 suffix per rail or post.
@@ -79,22 +83,31 @@ class BR_OT_SelectWholeAsset(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and selection_seed(context) is not None
+        if context.mode != 'OBJECT':
+            cls.poll_message_set(tr('Switch to Object Mode to use asset tools.'))
+            return False
+        if selection_seed(context) is None:
+            cls.poll_message_set(tr('Select one part to find its whole asset.'))
+            return False
+        return True
 
     def execute(self, context):
         view = context.view_layer
         seed = selection_seed(context)
-        selectable = set(context.selectable_objects)
+        if seed is None:
+            game_assets.tool_report(self, context, tr('Select one part to find its whole asset.'), 'WARNING')
+            return {'CANCELLED'}
+        selectable = set(game_assets.selectable_asset_objects(context))
         active, members = whole_asset(context, seed, selectable)
         if seed not in selectable or len(members) < 2:
-            self.report({'INFO'}, tr('No whole asset could be identified. Selection kept.'))
+            game_assets.tool_report(self, context, tr('No whole asset could be identified. Selection kept.'))
             return {'CANCELLED'}
         for obj in context.selected_objects:
             obj.select_set(False, view_layer=view)
         for obj in members:
             obj.select_set(True, view_layer=view)
         view.objects.active = active if active in members else seed
-        self.report({'INFO'}, tr('Selected {count} asset objects', count=len(members)))
+        game_assets.tool_report(self, context, tr('Selected {count} asset objects', count=len(members)))
         return {'FINISHED'}
 
 
