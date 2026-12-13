@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Pick, inspect and locate issues on a walking route without changing geometry."""
+"""Inspect a walking route and preview a local repair before applying it."""
 
 from dataclasses import dataclass
 
@@ -10,7 +10,7 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
-from . import asset_selection, game_assets, route_probe
+from . import asset_selection, game_assets, road_detour_surface, route_auto, route_detour, route_obstacle, route_probe
 from .localization import tr
 
 MAX_POINTS = 50
@@ -30,6 +30,7 @@ COLORS = {
     'clearance': (1, .64, .22, 1),
 }
 PATH_COLOR = (.30, .78, 1, 1)
+DETOUR_COLOR = (.35, .96, .58, 1)
 _reports = {}
 _pickers = {}
 _handler = None
@@ -51,6 +52,12 @@ class Review:
     page: int = 0
     focus: int = -1
     visible: bool = True
+    road: str = ''
+    detour: route_detour.Detour | None = None
+    strip: road_detour_surface.StripPlan | None = None
+    detour_note: str = ''
+    applied: bool = False
+    used_existing_road: bool = False
 
 
 def _key(context):
@@ -77,6 +84,9 @@ def _store_review(context, points):
     limits = _limits(context.scene)
     context.view_layer.update()
     review = Review(tuple(point.copy() for point in points), limits, route_probe.analyze(context, points, **limits))
+    road = road_detour_surface.recognize(context, review.points)
+    if road:
+        review.road = road.name
     _reports[_key(context)] = review
     _redraw(context)
     return review
@@ -98,17 +108,23 @@ def _draw_overlay():
     picker = _pickers.get(context.window.as_pointer())
     if picker and picker._area == context.area and picker._scene == context.scene:
         points, issues, focus = picker._points, (), -1
+        detour, strip = None, None
     else:
         review = _reports.get(_key(context))
         if not review or not review.visible or picker:
             return
         points, issues, focus = review.points, review.result.issues, review.focus
+        detour, strip = review.detour, review.strip
     if not points:
         return
     units = context.scene.unit_settings
     scale = max(units.scale_length, 1e-6) if units.system != 'NONE' else 1.0
     radius = .13 / scale
     paths = {PATH_COLOR: _path_segments(points)}
+    if detour is not None:
+        paths[DETOUR_COLOR] = _path_segments(detour.bypass)
+        if strip is not None:
+            paths[DETOUR_COLOR].extend(strip.preview_lines)
     for point in points:
         paths[PATH_COLOR].extend(_marker(point, radius))
     for index, issue in enumerate(issues):
@@ -142,7 +158,7 @@ def _pick_point(context, area, region, event):
 class BR_OT_CheckRoute(bpy.types.Operator):
     bl_idname = 'blendrelay.check_route'
     bl_label = 'Check Walkable Route'
-    bl_description = 'Pick a route and inspect its ground, width, slope, step height and overhead clearance'
+    bl_description = 'Find a blocked crossing on the selected road or fence, or pick two points to check the route'
 
     @classmethod
     def poll(cls, context):
@@ -152,10 +168,31 @@ class BR_OT_CheckRoute(bpy.types.Operator):
         self._area.header_text_set(tr(message, **values))
         self._area.tag_redraw()
 
+    def _auto_check(self, context):
+        area, region = _viewport(context)
+        if region is not None:
+            with context.temp_override(area=area, region=region):
+                try:
+                    points = route_auto.seed(context, _limits(context.scene))
+                except (ReferenceError, RuntimeError, ValueError):
+                    points = None
+                if points:
+                    return _run(self, context, points)
+        return None
+
+    def execute(self, context):
+        result = self._auto_check(context)
+        if result is None:
+            self.report({'INFO'}, tr('Pick the start and end to check this road.'))
+        return result or {'CANCELLED'}
+
     def invoke(self, context, _event):
         self._window_id = context.window.as_pointer()
         if self._window_id in _pickers:
             return {'CANCELLED'}
+        result = self._auto_check(context)
+        if result is not None:
+            return result
         self._area, _ = _viewport(context)
         self._scene, self._screen = context.scene, context.screen
         self._points = []
@@ -230,9 +267,197 @@ def _run(operator, context, points):
         operator.report({'WARNING'}, tr(str(error)))
         return {'CANCELLED'}
     count = len(review.result.issues)
-    operator.report({'WARNING' if count else 'INFO'},
+    if any(issue.obstacle for issue in review.result.issues):
+        _preview_detour(context, review)
+    operator.report({'WARNING' if count and review.detour is None else 'INFO'},
+                    tr('Detour preview ready') if review.detour is not None else
                     tr('Found {count} route issues', count=count) if count else tr('No route issues found in this check.'))
     return {'FINISHED'}
+
+
+def _preview_detour(context, review):
+    review.detour, review.strip = None, None
+    review.detour_note = ''
+    try:
+        context.view_layer.update()
+        road = road_detour_surface.recognize(context, review.points)
+        if not road:
+            raise ValueError('No existing road could be identified at the route ends.')
+        review.road = road.name
+        detour = route_detour.plan(context, review.points, review.result, road_names=(road.name,),
+                                  road_contains=road.contains, target=_obstacle_issue(review), **review.limits)
+        if detour is None:
+            raise ValueError('No nearby detour meets the character limits.')
+        limits = dict(review.limits, width_m=detour.width_m)
+        if not road_detour_surface.fits_existing(road, detour.bypass, detour.width_m):
+            review.strip = road_detour_surface.prepare(context, road, detour.bypass, **limits)
+        review.detour = detour
+        review.visible = True
+    except (ReferenceError, RuntimeError, ValueError) as error:
+        review.detour_note = str(error)
+    _redraw(context)
+    return review.detour is not None
+
+
+class BR_OT_PreviewRoadDetour(bpy.types.Operator):
+    bl_idname = 'blendrelay.preview_road_detour'
+    bl_label = 'Preview Automatic Road Detour'
+    bl_description = 'Find a walkable bend around the blockage and show the replacement road segment'
+
+    def execute(self, context):
+        review = _reports.get(_key(context))
+        area, region = _viewport(context)
+        if not review or not region or review.limits != _limits(context.scene):
+            return {'CANCELLED'}
+        with context.temp_override(area=area, region=region):
+            success = _preview_detour(context, review)
+        self.report({'INFO'} if success else {'WARNING'}, tr('Detour preview ready' if success else review.detour_note))
+        return {'FINISHED'} if success else {'CANCELLED'}
+
+
+class BR_OT_ApplyRoadDetour(bpy.types.Operator):
+    bl_idname = 'blendrelay.apply_road_detour'
+    bl_label = 'Apply Road Detour'
+    bl_description = 'Build the shown bend as an editable road segment using the existing road material. Undo is available'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        review = _reports.get(_key(context))
+        area, region = _viewport(context)
+        if not review or not review.detour or not region:
+            return {'CANCELLED'}
+        if review.limits != _limits(context.scene):
+            self.report({'WARNING'}, tr('Character limits changed. Recheck the route.'))
+            return {'CANCELLED'}
+        with context.temp_override(area=area, region=region):
+            try:
+                updated = _apply_detour(context, review)
+            except (ReferenceError, RuntimeError, ValueError) as error:
+                self.report({'WARNING'}, tr(str(error)))
+                return {'CANCELLED'}
+        _reports[_key(context)] = updated
+        _redraw(context)
+        self.report({'INFO'}, tr('Detour saved on the existing road.' if updated.used_existing_road
+                                 else 'Road detour built and checked.'))
+        return {'FINISHED'}
+
+
+def _apply_detour(context, review):
+    context.view_layer.update()
+    detour = review.detour
+    road = road_detour_surface.recognize(context, review.points)
+    changed = 'The road or ground changed. Recheck and preview the detour again.'
+    if road is None or road.name != review.road:
+        raise ValueError(changed)
+    limits = dict(review.limits, width_m=detour.width_m)
+    if route_probe.analyze(context, detour.bypass, **limits).issues:
+        raise ValueError(changed)
+    units = route_probe._Probe(context).scale
+    if review.strip is None:
+        if not road_detour_surface.fits_existing(road, detour.bypass, detour.width_m):
+            raise ValueError(changed)
+        patch = None
+    else:
+        strip = road_detour_surface.prepare(context, road, detour.bypass, **limits)
+        if len(strip.vertices) != len(review.strip.vertices) or any(
+            (Vector(a) - Vector(b)).length * units > .015
+            for a, b in zip(strip.vertices, review.strip.vertices)
+        ):
+            raise ValueError(changed)
+        patch = road_detour_surface.apply(context, strip) if strip.off_road else None
+    try:
+        context.view_layer.update()
+        if route_probe.analyze(context, detour.bypass, **review.limits).issues:
+            raise ValueError('The created road did not pass the walking check.')
+        result = route_probe.analyze(context, detour.points, **review.limits)
+    except (ReferenceError, RuntimeError, ValueError):
+        if patch is not None:
+            mesh = patch.data
+            bpy.data.objects.remove(patch, do_unlink=True)
+            if not mesh.users:
+                bpy.data.meshes.remove(mesh)
+        raise
+    if patch is None:
+        _save_route_guide(context, detour.points, road.name, units)
+    return Review(detour.points, review.limits, result, road=road.name, applied=True,
+                  used_existing_road=patch is None)
+
+
+def _save_route_guide(context, points, road_name, scale):
+    if not context.scene.is_editable:
+        raise ValueError('The scene must be editable to apply a route repair.')
+    lift = Vector((0, 0, .035 / scale))
+    for obj in context.scene.objects:
+        if (obj.type != 'CURVE' or not obj.get('blendrelay_road_route_guide')
+                or obj.get('blendrelay_source_road') != road_name or len(obj.data.splines) != 1):
+            continue
+        line = obj.data.splines[0]
+        if (len(line.points) == len(points) and all(
+            (obj.matrix_world @ point.co.to_3d() - expected - lift).length * scale <= .01
+            for point, expected in zip(line.points, points)
+        )):
+            return obj
+    name = tr('Checked road detour')
+    curve = bpy.data.curves.new(name, 'CURVE')
+    guide = None
+    try:
+        curve.dimensions = '3D'
+        line = curve.splines.new('POLY')
+        line.points.add(len(points) - 1)
+        origin = points[0]
+        for vertex, point in zip(line.points, points):
+            offset = point - origin
+            vertex.co = (*offset, 1.0)
+        guide = bpy.data.objects.new(name, curve)
+        guide.location = origin + lift
+        guide.hide_render = True
+        guide.show_in_front = True
+        guide.color = DETOUR_COLOR
+        guide['blendrelay_road_route_guide'] = True
+        guide['blendrelay_source_road'] = road_name
+        context.scene.collection.objects.link(guide)
+    except Exception:
+        if guide is not None:
+            bpy.data.objects.remove(guide, do_unlink=True)
+        bpy.data.curves.remove(curve)
+        raise
+    return guide
+
+
+def _obstacle_issue(review):
+    issues = review.result.issues
+    if 0 <= review.focus < len(issues) and issues[review.focus].obstacle:
+        return issues[review.focus]
+    candidates = {issue.obstacle: issue for issue in reversed(issues) if issue.obstacle}
+    return next(iter(candidates.values())) if len(candidates) == 1 else None
+
+
+class BR_OT_AdjustRouteObstacle(bpy.types.Operator):
+    bl_idname = 'blendrelay.adjust_route_obstacle'
+    bl_label = 'Move Route Obstacle'
+    bl_description = 'Move the identified asset as a whole to a safe nearby position and recheck the original route. Undo is available'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        review = _reports.get(_key(context))
+        area, region = _viewport(context)
+        if not review or not region or review.limits != _limits(context.scene):
+            return {'CANCELLED'}
+        issue = _obstacle_issue(review)
+        if issue is None:
+            self.report({'WARNING'}, tr('Choose a blocked location before moving an obstacle.'))
+            return {'CANCELLED'}
+        with context.temp_override(area=area, region=region):
+            try:
+                moved = route_obstacle.relocate(context, review.points, issue, review.limits)
+            except (ReferenceError, RuntimeError, ValueError) as error:
+                self.report({'WARNING'}, tr(str(error)))
+                return {'CANCELLED'}
+        _reports[_key(context)] = Review(review.points, review.limits, moved.result, road=review.road)
+        _redraw(context)
+        self.report({'INFO'}, tr('Moved {name} by {distance:.2f} m and rechecked the original route.',
+                                 name=moved.name, distance=moved.distance_m))
+        return {'FINISHED'}
 
 
 class BR_OT_RecheckRoute(bpy.types.Operator):
@@ -292,6 +517,9 @@ class BR_OT_RouteReportAction(bpy.types.Operator):
                 if view.view_perspective == 'CAMERA':
                     view.view_perspective = 'PERSP'
             review.focus, review.visible = self.issue, True
+            if (review.detour and issues[self.issue].obstacle
+                    and issues[self.issue].obstacle != review.detour.obstacle):
+                review.detour, review.strip = None, None
         _redraw(context)
         return {'FINISHED'}
 
@@ -314,19 +542,43 @@ def draw(layout, context):
     changed = review.limits != _limits(context.scene)
     if changed:
         report.label(text=tr('Character limits changed. Recheck the route.'), icon='INFO')
+    if review.road:
+        report.label(text=tr('Recognized road: {name}', name=review.road), icon='MESH_GRID')
+    if review.applied:
+        report.label(text=tr('Detour saved on the existing road.' if review.used_existing_road
+                             else 'Road detour built and checked.'), icon='CHECKMARK')
     row = report.row(align=True)
     row.operator(BR_OT_RecheckRoute.bl_idname, icon='FILE_REFRESH')
     row.operator(BR_OT_RouteReportAction.bl_idname, text='',
                  icon='HIDE_OFF' if review.visible else 'HIDE_ON').action = 'SHOW'
 
     issues = review.result.issues
+    if review.detour is not None:
+        action = report.column(align=True)
+        action.enabled = not changed
+        action.label(text=tr('Green preview · Road around the blockage'), icon='TRACKING_FORWARDS')
+        action.operator(BR_OT_ApplyRoadDetour.bl_idname, icon='CHECKMARK')
+    elif any(issue.kind in {'narrow', 'clearance'} for issue in issues):
+        if review.detour_note:
+            report.label(text=tr(review.detour_note), icon='INFO')
+        action = report.row()
+        action.enabled = not changed
+        action.operator(BR_OT_PreviewRoadDetour.bl_idname, icon='TRACKING_FORWARDS')
+    if any(issue.obstacle for issue in issues):
+        blocker = _obstacle_issue(review)
+        if blocker is None:
+            report.label(text=tr('Choose a blocked location before moving an obstacle.'), icon='INFO')
+        action = report.row()
+        action.enabled = not changed and blocker is not None
+        action.operator(BR_OT_AdjustRouteObstacle.bl_idname, icon='TRANSFORM_MOVE')
     if not issues:
         report.label(text=tr('No route issues found in this check.'), icon='CHECKMARK')
         return
     report.label(text=tr('{count} issues · Click to locate', count=len(issues)), icon='ERROR')
     start = review.page * ISSUES_PER_PAGE
     for index, issue in enumerate(issues[start:start + ISSUES_PER_PAGE], start):
-        label = tr('{distance:.1f} m · {issue}', distance=issue.start_m, issue=tr(KINDS[issue.kind]))
+        description = tr('Blocked by {name}', name=issue.obstacle) if issue.obstacle else tr(KINDS[issue.kind])
+        label = tr('{distance:.1f} m · {issue}', distance=issue.start_m, issue=description)
         row = report.row()
         item = row.operator(BR_OT_RouteReportAction.bl_idname, text=label,
                             icon='ZOOM_SELECTED', depress=review.focus == index)
@@ -360,7 +612,8 @@ def _clear_all(*_):
     _reports.clear()
 
 
-CLASSES = (BR_PG_RouteSettings, BR_OT_CheckRoute, BR_OT_RecheckRoute, BR_OT_RouteReportAction)
+CLASSES = (BR_PG_RouteSettings, BR_OT_CheckRoute, BR_OT_PreviewRoadDetour, BR_OT_ApplyRoadDetour, BR_OT_AdjustRouteObstacle,
+           BR_OT_RecheckRoute, BR_OT_RouteReportAction)
 
 
 def register():
