@@ -253,9 +253,18 @@ def dissolve(context, root):
         select_object(context, children[0])
 
 
+def asset_viewport(context):
+    area = getattr(context, 'area', None)
+    if area and area.type == 'VIEW_3D':
+        return area
+    screen = getattr(context, 'screen', None)
+    return max((item for item in screen.areas if item.type == 'VIEW_3D'),
+               key=lambda item: item.width * item.height, default=None) if screen else None
+
+
 def redraw_review(_item, context):
-    if context.area:
-        context.area.tag_redraw()
+    if area := asset_viewport(context):
+        area.tag_redraw()
 
 
 class BR_PG_AssetReview(bpy.types.PropertyGroup):
@@ -299,8 +308,8 @@ def draw_review(area_id, object_names, rows):
 
 def finish_preview(context):
     stop_preview()
-    if context.area is not None:
-        context.area.tag_redraw()
+    if area := asset_viewport(context):
+        area.tag_redraw()
 
 
 class BR_OT_OrganizeGameAsset(bpy.types.Operator):
@@ -342,11 +351,12 @@ class BR_OT_OrganizeGameAsset(bpy.types.Operator):
         self._count = len(plan.members)
         self._has_foundation = plan.foundation in plan.members
         stop_preview()
-        if plan.review and context.area and context.area.type == 'VIEW_3D':
+        viewport = asset_viewport(context)
+        if plan.review and viewport:
             names = [candidate.object.name for candidate, _ in plan.review]
             _preview = bpy.types.SpaceView3D.draw_handler_add(
-                draw_review, (context.area.as_pointer(), names, self.review), 'WINDOW', 'POST_VIEW')
-            context.area.tag_redraw()
+                draw_review, (viewport.as_pointer(), names, self.review), 'WINDOW', 'POST_VIEW')
+            viewport.tag_redraw()
         return context.window_manager.invoke_props_dialog(
             self, width=470, title=tr('Organize as Game Asset'), confirm_text=tr('Organize Asset'), translate=False)
 
@@ -506,6 +516,11 @@ class BR_PT_GameAsset(bpy.types.Panel):
     bl_region_type = 'UI'
     bl_category = 'BlendRelay'
     bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        from . import ai_editor
+        return ai_editor.viewport_settings_visible(context)
 
     def draw(self, context):
         self.layout.operator_context = 'INVOKE_DEFAULT'

@@ -261,18 +261,19 @@ class BR_OT_LocateAssetIssue(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(context.area and context.area.type == 'VIEW_3D')
+        return context.mode == 'OBJECT' and assets.asset_viewport(context) is not None
 
     def execute(self, context):
         obj = context.view_layer.objects.get(self.target)
-        region = next((r for r in context.area.regions if r.type == 'WINDOW'), None)
+        area = assets.asset_viewport(context)
+        region = next((r for r in area.regions if r.type == 'WINDOW'), None) if area else None
         if not obj or not region or not obj.visible_get(view_layer=context.view_layer):
             self.report({'WARNING'}, tr('The reported object is hidden or no longer in this view. Run the check again.'))
             return {'CANCELLED'}
         assets.select_object(context, obj)
-        with context.temp_override(region=region):
+        with context.temp_override(area=area, region=region):
             bpy.ops.view3d.view_selected(use_all_regions=False)
-        context.area.tag_redraw()
+        area.tag_redraw()
         return {'FINISHED'}
 
 

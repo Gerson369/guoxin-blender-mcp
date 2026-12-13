@@ -163,6 +163,11 @@ class BR_PT_AssetLibrary(bpy.types.Panel):
     bl_category='BlendRelay'
     bl_options={'DEFAULT_CLOSED'}
 
+    @classmethod
+    def poll(cls, context):
+        from . import ai_editor
+        return ai_editor.viewport_settings_visible(context)
+
     def draw(self,context):
         scene=context.scene;layout=self.layout
         box=layout.box()

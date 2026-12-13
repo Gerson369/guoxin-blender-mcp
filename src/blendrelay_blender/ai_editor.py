@@ -42,6 +42,7 @@ STATE = {
     'hover': None,
     'dock_drag': None,
     'rewrite_job': None,
+    'queued_followup': None,
     'rewrite_originals': {},
     'rewrite_scroll': 0,
     'text_selection': None,
@@ -506,6 +507,12 @@ def any_open(context=None):
     return any(True for _ in ai_areas())
 
 
+def viewport_settings_visible(context):
+    # The chat's Settings button is the single settings entrance on this screen.
+    screen = getattr(context, 'screen', None)
+    return not screen or not any(is_ai_area(area) for area in screen.areas)
+
+
 def captured(context):
     """Keep a scrollbar or reply selection drag in its original region."""
     drag = STATE['scroll_drag']
@@ -683,6 +690,7 @@ def _tick():
         if scene is not None:
             _sync_chat(scene)
             _poll_rewrite(scene)
+            _poll_queued_followup(bpy.context)
             _poll_followups(scene)
         if found:
             hud.ensure_hud_modal()
@@ -1513,7 +1521,7 @@ def _rewrite_label(scene):
 def _request_rewrite(context):
     from . import bridge_ui, prompt_rewrite, setup_check
     scene = context.scene
-    if _running() or STATE['rewrite_job'] is not None:
+    if STATE['rewrite_job'] is not None:
         return
     if (original := _rewrite_original(scene)) is not None:
         scene.blendrelay_codex_prompt = original
@@ -1545,7 +1553,7 @@ def _request_rewrite(context):
 
 def _poll_rewrite(scene):
     job = STATE['rewrite_job']
-    if job is None:
+    if job is None or _draft_marked(scene):
         return
     owner, draft, replies = job
     try:
@@ -1704,27 +1712,34 @@ def _draw_composer_options(bounds, scene, left, width, s, agent, running, floati
     _lines([(x - 5 * s, y + 5 * s), (x - 5 * s, y + 21 * s)], BORDER, s)
     if floating:
         send_box = (right - 66 * s, y, 66 * s, icon_size)
-        from . import bridge_ui
-        has_draft = bool(scene.blendrelay_codex_prompt.strip() or bridge_ui.reference_images(scene))
-        hot = _click(bounds, 'composer_send', send_box) if running or has_draft else False
-        color = SURFACE_HI if running or not has_draft else (0.51, 0.79, 1.0, 1.0)
-        _box(*send_box, 8 * s, _alpha(color, 1 if hot or running else .88))
-        action = tr('Stop') if running else tr('Send')
-        ink = TEXT if running else BG if has_draft else MUTED
+        has_draft = bool(scene.blendrelay_codex_prompt.strip())
+        hot = _click(bounds, 'composer_send', send_box) if has_draft else False
+        color = (0.51, 0.79, 1.0, 1.0) if has_draft else SURFACE_HI
+        _box(*send_box, 8 * s, _alpha(color, 1 if hot else .88))
+        action = tr('Queue follow-up') if running else tr('Send')
+        ink = BG if has_draft else MUTED
         bx, by, bw, bh = send_box
-        hud._draw_text_centered(action, bx, by, bw - 12 * s, bh, size=11.5 * s, color=ink)
-        tip = bx + bw - 14 * s
         if running:
-            _box(tip - 3 * s, center_y - 3 * s, 6 * s, 6 * s, 1.2 * s, ink)
+            hud._draw_text_centered(action, *send_box, size=11 * s, color=ink)
         else:
+            hud._draw_text_centered(action, bx, by, bw - 12 * s, bh, size=11.5 * s, color=ink)
+            tip = bx + bw - 14 * s
             _lines([(tip - 3 * s, center_y), (tip, center_y + 3 * s), (tip + 3 * s, center_y)], ink, 1.4 * s)
             _lines([(tip, center_y + 3 * s), (tip, center_y - 4 * s)], ink, 1.4 * s)
         right -= 72 * s
+    if running:
+        stop_box = (right - icon_size, y, icon_size, icon_size)
+        hot = _click(bounds, 'composer_stop', stop_box)
+        _box(*stop_box, 8 * s, SURFACE_HI if hot else SURFACE)
+        _box(stop_box[0] + 9 * s, center_y - 4 * s, 8 * s, 8 * s, 2 * s, TEXT)
+        if hot:
+            bounds['rewrite_hint'] = tr('Stop')
+        right -= 32 * s
 
     label = _rewrite_label(scene)
     original = _rewrite_original(scene)
     busy = STATE['rewrite_job'] is not None
-    can_rewrite = (bool(scene.blendrelay_codex_prompt.strip()) or original is not None) and not running and not busy
+    can_rewrite = (bool(scene.blendrelay_codex_prompt.strip()) or original is not None) and not busy
     rewrite_box = (right - icon_size, y, icon_size, icon_size)
     hot = _click(bounds, 'rewrite', rewrite_box)
     _box(*rewrite_box, 8 * s, SURFACE_HI if hot and can_rewrite else SURFACE)
@@ -1920,7 +1935,9 @@ def draw_editor():
     draft_top = max(field_top, attachment_top) + 8 * s
     preview_y = draft_top + 6 * s
     preview_h = 0 if floating else _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y, measure_only=True)
-    suggestions_y = preview_y + preview_h
+    queue_y = preview_y + preview_h
+    queue_height = _draw_queue_notice(bounds, scene, x, queue_y, width, s, measure_only=True)
+    suggestions_y = queue_y + queue_height
     suggestions_h = _draw_followups(bounds, scene, x, width, suggestions_y, s, measure_only=True, compact=compact)
     covered_top = suggestions_y + suggestions_h + 4 * s
     conv_top = rh - header_h
@@ -1936,7 +1953,7 @@ def draw_editor():
     if floating:
         card = (x - 8 * s, panel_bottom, width + 16 * s, draft_top - panel_bottom)
         bounds['composer_card'] = card
-        if preview_h or suggestions_h:
+        if preview_h or queue_height or suggestions_h:
             bounds['composer_supplement'] = (x - 8 * s, preview_y - 4 * s, width + 16 * s, covered_top - preview_y + 4 * s)
             _box(*bounds['composer_supplement'], 10 * s, BG)
         _box(card[0] - 1 * s, card[1] - 3 * s, card[2] + 2 * s, card[3], 16 * s, (0, 0, 0, .30))
@@ -1947,7 +1964,8 @@ def draw_editor():
         draft = scene.blendrelay_codex_prompt
         editor = STATE['native']
         if not draft and not editor.marked() and not editor.current():
-            hint = STATE['followups'][0] if _suggestion_visible(scene) else tr('Type your message…')
+            hint = (STATE['followups'][0] if _suggestion_visible(scene) else
+                    tr('Write a follow-up…' if running else 'Type your message…'))
             _text(_fit(hint, field[2], 15 * s), field[0], field_top - 21 * s, 15 * s, FAINT)
     else:
         _box(0, 0, region.width, conv_bottom, 0, BG)
@@ -1958,6 +1976,7 @@ def draw_editor():
     _draw_chat_attachments(bounds, scene, x, width, s, start=attachment_y, compact=compact)
     if preview_h:
         _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y)
+    _draw_queue_notice(bounds, scene, x, queue_y, width, s)
     _draw_followups(bounds, scene, x, width, suggestions_y, s, compact=compact)
 
     above = min(covered_top + 2 * s, conv_top - 28 * s)
@@ -1994,10 +2013,94 @@ def _flash(message):
     hud.HUD_STATE['flash_time'] = time.monotonic()
 
 
+def _draft_marked(scene):
+    editor = STATE['native']
+    return bool(editor and STATE['native_scene'] == scene and editor.marked())
+
+
+def _queued_for(scene):
+    pending = STATE['queued_followup']
+    return pending if pending and pending['scene'] == scene.as_pointer() and pending['file'] == bpy.data.filepath else None
+
+
+def _queue_followup(context):
+    from . import bridge_ui
+    scene = context.scene
+    run_id = bridge_ui.STATE.get('active_agent_run_id')
+    if not run_id or not bridge_ui.run_is_here():
+        _flash(tr('This draft belongs to another task. It was kept.'))
+        return
+    draft = scene.blendrelay_codex_prompt
+    if not draft.strip():
+        return
+    STATE['queued_followup'] = dict(
+        scene=scene.as_pointer(), file=bpy.data.filepath, run=run_id, draft=draft,
+        attachments=tuple(bridge_ui.reference_images(scene)), chat=_chat['id'], ready=False,
+    )
+    tag_redraw()
+
+
+def transfer_queued_followup(old_run, new_run):
+    pending = STATE['queued_followup']
+    if pending and old_run and pending['run'] == old_run:
+        pending['run'] = new_run
+
+
+def finish_queued_followup(run_id, success):
+    pending = STATE['queued_followup']
+    if not pending or not run_id or pending['run'] != run_id:
+        return False
+    if success:
+        pending['ready'] = True
+    else:
+        STATE['queued_followup'] = None
+        _flash(tr('Follow-up kept in your draft.'))
+    tag_redraw()
+    return success
+
+
+def _poll_queued_followup(context):
+    from . import bridge_ui
+    pending = STATE['queued_followup']
+    if pending is None:
+        return
+    scene = context.scene
+    if (_queued_for(scene) is None or (pending['chat'] and pending['chat'] != _chat['id'])
+            or scene.blendrelay_codex_prompt != pending['draft']
+            or tuple(bridge_ui.reference_images(scene)) != pending['attachments']):
+        STATE['queued_followup'] = None
+        _flash(tr('Queue cleared. Review and send your current draft again.'))
+        tag_redraw()
+        return
+    if pending['ready'] and not _running() and not _draft_marked(scene) and not STATE['rewrite_job']:
+        STATE['queued_followup'] = None
+        _send(context)  # Normal send owns draft and attachment cleanup after a successful launch.
+
+
+def _draw_queue_notice(bounds, scene, x, y, width, scale, measure_only=False):
+    if not _queued_for(scene):
+        return 0
+    height = 29 * scale
+    if measure_only:
+        return height
+    box = (x, y, width, 25 * scale)
+    _box(*box, 7 * scale, SURFACE, BORDER)
+    cancel = (x + width - 26 * scale, y, 26 * scale, box[3])
+    hot = _click(bounds, 'cancel_followup', cancel)
+    if hot:
+        _box(*cancel, 7 * scale, SURFACE_HI)
+    hud._draw_text_centered('×', *cancel, size=14 * scale, color=TEXT)
+    label = _fit(tr('Follow-up queued · sends when this task finishes'), width - 41 * scale, 11 * scale)
+    _text(label, x + 9 * scale, y + 8 * scale, 11 * scale, TEXT)
+    return height
+
+
 def _send(context):
     if _running() or not hud._submit_agent_prompt(context):
         return {'CANCELLED'}
     from . import bridge_ui
+    if _queued_for(context.scene):
+        STATE['queued_followup'] = None
     STATE['rewrite_originals'].pop(context.scene.as_pointer(), None)
     job = STATE['rewrite_job']
     if job and job[0] == context.scene:
@@ -2026,7 +2129,7 @@ _original_node_header = None
 def _send_bounds(region):
     scale = _ui_scale()
     height = min(20 * scale, region.height - 4 * scale)
-    width = 64 * scale
+    width = 72 * scale if region.type == 'HEADER' and _running() else 64 * scale
     right = region.width - 8 * scale
     if region.type == 'HEADER':
         x, lane = _chat_lane(region.width, scale)
@@ -2048,7 +2151,7 @@ def draw_prompt_field(layout, context, *, attachment=False):
     if attachment:
         row.operator('blendrelay.browse_reference_image', text='', icon='ADD')
         row.menu('BLENDRELAY_MT_capture', text='', icon='IMAGE_DATA')
-    placeholder = tr('Type your message…')
+    placeholder = tr('Write a follow-up…' if not attachment and _running() else 'Type your message…')
     if not attachment and _suggestion_visible(context.scene):
         placeholder = STATE['followups'][0]
     row.prop(context.scene, 'blendrelay_codex_prompt', text='', placeholder=placeholder)
@@ -2074,10 +2177,11 @@ def draw_send_button(region):
     from . import bridge_ui
     scene = bpy.context.scene
     has_draft = bool(scene.blendrelay_codex_prompt.strip() or bridge_ui.reference_images(scene))
-    color = SURFACE_HI if running else ACCENT if has_draft else SURFACE
-    label_color = TEXT if running else BG if has_draft else FAINT
+    stop = running and region.type == 'TOOL_HEADER'
+    color = SURFACE_HI if stop else ACCENT if has_draft else SURFACE
+    label_color = TEXT if stop else BG if has_draft else FAINT
     _box(*rect, 5 * _ui_scale(), color)
-    hud._draw_text_centered(tr('Stop' if running else 'Send'), *rect,
+    hud._draw_text_centered(tr('Stop' if stop else 'Queue follow-up' if running else 'Send'), *rect,
                             size=11 * _ui_scale(), color=label_color)
 
 
@@ -2176,7 +2280,7 @@ def handle_header_event(context, event):
         if all(left <= px <= left + width and bottom <= py <= bottom + height for px, py in (
             (event.mouse_x, event.mouse_y), (event.mouse_prev_press_x, event.mouse_prev_press_y),
         )):
-            _send_after_native_edit(context.window, context.scene, _running())
+            _send_after_native_edit(context.window, context.scene, region_type == 'TOOL_HEADER' and _running())
             return True
     return False
 
@@ -2213,8 +2317,11 @@ def _send_after_native_edit(window, scene, stop):
                 if stop:
                     if _running():
                         bpy.ops.blendrelay.cancel_agent()
-                elif not _running() and scene.blendrelay_codex_prompt.strip():
-                    _send(bpy.context)
+                elif scene.blendrelay_codex_prompt.strip():
+                    if _running():
+                        _queue_followup(bpy.context)
+                    else:
+                        _send(bpy.context)
         except ReferenceError:
             pass  # The window or scene closed between the click and dispatch.
         return None
@@ -2240,13 +2347,20 @@ def _activate(context, area, region, key):
                 menu.layout.operator(BR_OT_UseFollowup.bl_idname, text=label).index = index
         with context.temp_override(area=area, region=region):
             context.window_manager.popup_menu(draw)
+    elif name == 'composer_stop':
+        _send_after_native_edit(context.window, context.scene, True)
+    elif name == 'cancel_followup':
+        if _queued_for(context.scene):
+            STATE['queued_followup'] = None
+            _flash(tr('Follow-up kept in your draft.'))
+            tag_redraw()
     elif name == 'composer_send':
         editor = STATE['native']
         if editor and STATE['native_scene'] == context.scene:
-            if editor.marked() and not _running():
+            if editor.marked():
                 return
             editor.sync(context.scene)
-        _send_after_native_edit(context.window, context.scene, _running())
+        _send_after_native_edit(context.window, context.scene, False)
     elif name == 'rewrite':
         editor = STATE['native']
         if editor and STATE['native_scene'] == context.scene:
@@ -2576,7 +2690,7 @@ def handle_event(context, event, area, region, rx, ry):
         # would take the release as a choice and change the setting by accident.
         pressed, STATE['pressed'] = STATE.get('pressed'), None
         began_on_button = False
-        if hit in {'rewrite', 'capture_viewport', 'composer_send'}:
+        if hit in {'rewrite', 'capture_viewport', 'composer_send', 'composer_stop', 'cancel_followup'}:
             left, bottom, width, height = bounds['click'][hit]
             px, py = event.mouse_prev_press_x - region.x, event.mouse_prev_press_y - region.y
             began_on_button = left <= px <= left + width and bottom <= py <= bottom + height
@@ -2593,11 +2707,11 @@ def handle_event(context, event, area, region, rx, ry):
 
 def _panel_classes():
     """The 3D Viewport's BlendRelay sidebar panels, also shown in the AI editor's sidebar."""
-    from . import bridge_ui, asset_ui
+    from . import bridge_ui, asset_ui, game_assets
     panels = []
     # Separate Panel classes that reuse the draw functions: subclassing a registered
     # panel breaks Blender's link to the original, and the viewport panel stops drawing.
-    for base in (bridge_ui.BR_PT_Main, asset_ui.BR_PT_AssetLibrary):
+    for base in (bridge_ui.BR_PT_Main, asset_ui.BR_PT_AssetLibrary, game_assets.BR_PT_GameAsset):
         attributes = {
             'bl_idname': base.bl_idname + '_AIEditor',
             'bl_label': base.bl_label,
@@ -2749,6 +2863,7 @@ def unregister():
     STATE['dock_drag'] = None
     STATE['rewrite_job'] = None
     STATE['rewrite_originals'].clear()
+    STATE['queued_followup'] = None
     STATE['followup_job'] = None
     STATE['followups'] = ()
     chat_images.clear()

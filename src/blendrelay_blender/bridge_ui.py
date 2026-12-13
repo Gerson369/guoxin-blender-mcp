@@ -1399,11 +1399,13 @@ def check_agent():
             print('[BlendRelay] Starting automatic visual audit and repair pass.',flush=True)
             try:
                 start_agent(bpy.context,prompt_override=verify_prompt,verification_pass=True)
+                ai_editor.transfer_queued_followup(run_id, STATE['active_agent_run_id'])
             finally:
                 set_reference_images(bpy.context.scene,kept)
             return
         except Exception as verify_error:
             failure=f'Automatic visual verification could not start: {verify_error}'
+    queued_next = ai_editor.finish_queued_followup(run_id, failure is None and own_scene)
     if failure is None:
         if not message and log_path and Path(log_path).exists():
             log_text = Path(log_path).read_text(encoding='utf-8', errors='replace').strip()
@@ -1422,8 +1424,7 @@ def check_agent():
             tell('The file was opened again as this task finished, so the changes it made since the file '
                  'was last saved are gone. No check or checkpoint was made.', 'status')
         tell('', 'end')
-        if own_scene and not reopened and STATE.get('agent_backend') == 'CODEX':
-            from . import ai_editor
+        if own_scene and not reopened and not queued_next and STATE.get('agent_backend') == 'CODEX':
             ai_editor.schedule_followups(bpy.context.scene, message)
         print(f"\n[BlendRelay] {agent_name} task finished successfully (code 0).", flush=True)
         if recovered:
@@ -1784,6 +1785,7 @@ def stop_agent_run(status, note=''):
         with ai_editor._lock:  # From here no line of this run reaches the chat (see feed).
             STATE['stopped_runs'].add(STATE['active_agent_run_id'])
         STATE['stopping_run'] = (STATE['active_agent_run_id'], proc, time.monotonic() + STOPPING_SECONDS)
+    ai_editor.finish_queued_followup(STATE.get('active_agent_run_id'), False)
     STATE['agent_process'] = None
     STATE['codex_process'] = None
     STATE['active_agent_run_id'] = None
@@ -2382,6 +2384,10 @@ class BR_PT_Main(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'BlendRelay'
+
+    @classmethod
+    def poll(cls, context):
+        return ai_editor.viewport_settings_visible(context)
 
     def draw(self, context):
         layout = self.layout

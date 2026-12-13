@@ -542,4 +542,10 @@ MESSAGES.update({
     "Centre whole assets at their foundations and loose meshes at their geometry": "把整栋资产原点放到地基中心，把普通散件原点放到自身中心",
     "No safe origin could be inferred for the selection.": "所选对象暂无可自动整理的中心点。请确认资产地基或选择普通网格。",
     "Origins adjusted: {changed} · Already centred: {centred} · Skipped: {skipped}": "已整理 {changed} 个 · 已居中 {centred} 个 · 跳过 {skipped} 个",
+    "Write a follow-up…": "输入补充内容…",
+    "Queue follow-up": "排队发送",
+    "Follow-up queued · sends when this task finishes": "补充已排队，当前任务成功后发送",
+    "This draft belongs to another task. It was kept.": "正在执行的是另一个场景的任务，当前草稿已保留。",
+    "Follow-up kept in your draft.": "补充内容已留在草稿中。",
+    "Queue cleared. Review and send your current draft again.": "草稿或会话已变化。检查当前草稿后可重新发送。",
 })
