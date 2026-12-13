@@ -17,6 +17,8 @@ UP = asset_check.UP
 DOWN = asset_check.DOWN
 FOOTING_KEY = "blendrelay_stair_footing"
 PREVIEW_COLOR = (0.38, .94, .64, 1)
+_CLOSE_RISE_M = .12
+_DEFAULT_DEPTH_M = 1.5
 _previews = set()
 _array_pickers = {}
 
@@ -248,8 +250,29 @@ class GroundPlan:
     pad: tuple | None = None
 
 
-def ground_plan(context, obj, *, extra_excluded=(), update=True, dependable_ground_only=False, ground=None):
-    from . import scatter_ground
+def rigid_terrain_surfaces(context, excluded):
+    from . import scatter_ground, smart_ground
+
+    terrain = smart_ground._floor_selection(context, None, excluded)
+    return scatter_ground._surface_targets(context, terrain, excluded)
+
+
+def _crosses_ground(soil, points, top, units):
+    from . import scatter_ground, smart_ground
+
+    # Keep the usual close-contact search unless the model actually crosses a
+    # recognizable ground surface. A deck entirely above it is not its footing.
+    return any(
+        normal > .008 and _CLOSE_RISE_M < (height - point.z) * units and height <= top
+        for point in points
+        for height, normal in scatter_ground._hits(soil, point, units, depth_m=0,
+                                                   rise_m=smart_ground.MAX_OBJECT_LIFT_M)
+    )
+
+
+def ground_plan(context, obj, *, extra_excluded=(), update=True, dependable_ground_only=False,
+                ground=None, terrain_surfaces=None):
+    from . import scatter_ground, smart_ground
 
     if (obj is None or not obj.visible_get(view_layer=context.view_layer)
             or (obj.type != 'MESH' and assets.asset_root(obj) != obj)):
@@ -274,28 +297,42 @@ def ground_plan(context, obj, *, extra_excluded=(), update=True, dependable_grou
     points = asset_check.underside_samples(footing, depsgraph, units)
     if not points:
         raise ValueError('The asset footing could not be sampled.')
-    if ground is not None and not is_stair:
+    bounds = preview_bounds(depsgraph, meshes)
+    top = max(corner.z for corners in bounds for corner in corners)
+    soil = ()
+    if is_stair:
+        water = scatter_ground.water_surfaces(context, excluded)
+    elif ground is not None:
         soil, water = scatter_ground._surfaces(context, (ground,), excluded)
+    else:
+        candidates, water = (rigid_terrain_surfaces(context, excluded)
+                             if terrain_surfaces is None else terrain_surfaces)
+        if candidates and _crosses_ground(candidates, points, top, units):
+            soil = candidates
+    if soil:
+        depth = scatter_ground.EXPLICIT_DOWNWARD_REACH_M if ground is not None else _DEFAULT_DEPTH_M
         hits = [scatter_ground._terrain_height(soil, water, point, units,
-                                               depth_m=scatter_ground.EXPLICIT_DOWNWARD_REACH_M,
-                                               rise_m=scatter_ground.EXPLICIT_UPWARD_REACH_M) for point in points]
+                                               depth_m=depth,
+                                               rise_m=smart_ground.MAX_OBJECT_LIFT_M) for point in points]
         if any(reason == 'submerged' for _, reason in hits):
-            raise ValueError('Chosen ground under the model is submerged.')
+            raise ValueError('Chosen ground under the model is submerged.' if ground is not None else 'Under water')
         if any(reason == 'ambiguous_ground' for _, reason in hits):
-            raise ValueError('Chosen ground has multiple possible support levels.')
+            raise ValueError('Chosen ground has multiple possible support levels.' if ground is not None
+                             else 'Multiple possible ground surfaces')
         if any(reason == 'overhang' for _, reason in hits):
             raise ValueError('Terrain blocks the vertical path')
         heights = [height if reason != 'steep' else None for height, reason in hits]
+        if ground is None and any(height is not None and height > top for height in heights):
+            raise ValueError('Terrain blocks the vertical path')
     else:
         supports = [support for support in surfaces_available(footing, points, depsgraph, units, excluded)
                     if not scatter_ground.is_water_surface(support[0].original)]
         if ground is not None:
             supports = [support for support in supports if support[0].original == ground]
         elif dependable_ground_only:
-            from .smart_ground import is_ground_surface
-            supports = [support for support in supports if is_ground_surface(support[0].original)]
-        heights = [support_height(supports, point, .12 / units, 1.62 / units) for point in points]
-        water = scatter_ground.water_surfaces(context, excluded)
+            supports = [support for support in supports if smart_ground.is_ground_surface(support[0].original)]
+        heights = [support_height(supports, point, _CLOSE_RISE_M / units,
+                                  (_CLOSE_RISE_M + _DEFAULT_DEPTH_M) / units) for point in points]
     deltas = [height - point.z for point, height in zip(points, heights) if height is not None]
     required_fraction = .85 if is_stair else .65
     if len(deltas) < max(1, len(points) * required_fraction):
@@ -319,7 +356,7 @@ def ground_plan(context, obj, *, extra_excluded=(), update=True, dependable_grou
         raise ValueError('Only part of this footing is supported. Review the contact points.')
     if abs(dz) * units <= asset_check.SUPPORT_TOLERANCE_M:
         raise ValueError('The selected asset is already supported.')
-    return GroundPlan(obj, UP * dz, preview_bounds(depsgraph, meshes))
+    return GroundPlan(obj, UP * dz, bounds)
 
 
 

@@ -4,6 +4,7 @@
 from array import array
 from collections import Counter
 from dataclasses import dataclass
+from itertools import chain
 import re
 
 import bpy
@@ -55,6 +56,19 @@ class Batch:
     @property
     def to_apply(self):
         return len(self.plans) + sum(len(plan.items) for plan in (*self.parts, *self.forests))
+
+    @property
+    def vertical_moves(self):
+        offsets = chain(
+            (plan.movement.z for plan in self.plans if plan.pad is None),
+            (item.delta_z for plan in self.parts for item in plan.items),
+            (tree.target.z - tree.base.z for plan in self.forests for tree in plan.items),
+        )
+        raised = lowered = 0
+        for offset in offsets:
+            raised += offset > 0
+            lowered += offset < 0
+        return raised, lowered
 
     @property
     def protected(self):
@@ -172,6 +186,7 @@ def build_batch(context, targets, *, protect_connections=False, ground=None):
         else:
             movable.append(obj)
     excluded = {obj for root in movable for obj in (root, *root.children_recursive)}
+    terrain_surfaces = None
     for obj in movable:
         try:
             if scatter_ground.is_scatter_batch(obj):
@@ -185,8 +200,11 @@ def build_batch(context, targets, *, protect_connections=False, ground=None):
                     parts.append(parts_plan)
                     already += parts_plan.already
                     continue
+            if terrain_surfaces is None and ground is None and not placement.stair(obj):
+                terrain_surfaces = placement.rigid_terrain_surfaces(context, excluded)
             plans.append(placement.ground_plan(context, obj, extra_excluded=excluded, update=False,
-                                                dependable_ground_only=protect_connections, ground=ground))
+                                                dependable_ground_only=protect_connections, ground=ground,
+                                                terrain_surfaces=terrain_surfaces))
         except ValueError as error:
             if str(error) == 'The selected asset is already supported.':
                 already += 1
@@ -286,7 +304,7 @@ def review_items(batch):
 class BR_OT_GroundSelected(bpy.types.Operator):
     bl_idname = 'blendrelay.ground_selected'
     bl_label = 'Ground Each Selected Item'
-    bl_description = 'Preview a separate ground height for each selected model or tree'
+    bl_description = 'Preview lifting buried models and lowering floating models to the ground'
     bl_options = {'UNDO'}
 
     target: bpy.props.StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
@@ -302,9 +320,9 @@ class BR_OT_GroundSelected(bpy.types.Operator):
     @classmethod
     def description(cls, _context, properties):
         if properties.choose_scope:
-            return tr('Ground the selected models or all visible assets from one tool')
+            return tr('Lift buried models or lower floating models, for the selection or all visible assets')
         if properties.all_models:
-            return tr('Preview grounding for all visible asset groups and scatter batches')
+            return tr('Preview upward and downward grounding for visible asset groups and scatter batches')
         return tr(cls.bl_description)
 
     @classmethod
@@ -403,7 +421,8 @@ class BR_OT_GroundSelected(bpy.types.Operator):
             if self.scope == 'SELECTED':
                 self.layout.prop_search(self, 'ground_name', context.scene, 'objects', text=tr('Optional Ground Surface'))
                 if self.ground_name:
-                    self.layout.label(text=tr('Check this surface farther below the selection.'), icon='RESTRICT_SELECT_OFF')
+                    self.layout.label(text=tr('Use the chosen surface to check for lifting or lowering.'),
+                                      icon='RESTRICT_SELECT_OFF')
             self.layout.separator()
         if self._error:
             self.layout.label(text=tr(self._error), icon='ERROR')
@@ -415,6 +434,9 @@ class BR_OT_GroundSelected(bpy.types.Operator):
         total = batch.to_apply + batch.already + skipped + batch.protected
         self.layout.label(text=tr('{total} checked · {moved} to move · {supported} already supported',
                                   total=total, moved=batch.to_apply, supported=batch.already), icon='INFO')
+        raised, lowered = batch.vertical_moves
+        if raised or lowered:
+            self.layout.label(text=tr('Raise {raised} · Lower {lowered}', raised=raised, lowered=lowered))
         if any(plan.pad for plan in batch.plans):
             self.layout.label(text=tr('Add a footing pad and keep the stair at its current height.'))
         if batch.kept:
@@ -457,8 +479,12 @@ class BR_OT_GroundSelected(bpy.types.Operator):
             return {'CANCELLED'}
         ground_review.publish(context, review_items(result), moved=moved, supported=result.already,
                               protected=result.kept)
-        assets.tool_report(self, context, tr('Grounded {moved} · Already supported {supported} · Kept in place {protected}',
-                                              moved=moved, supported=result.already, protected=result.kept))
+        message = tr('Grounded {moved} · Already supported {supported} · Kept in place {protected}',
+                     moved=moved, supported=result.already, protected=result.kept)
+        raised, lowered = result.vertical_moves
+        if raised or lowered:
+            message += ' · ' + tr('Raised {raised} · Lowered {lowered}', raised=raised, lowered=lowered)
+        assets.tool_report(self, context, message)
         return {'FINISHED'} if moved else {'CANCELLED'}
 
 

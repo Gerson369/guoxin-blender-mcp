@@ -26,6 +26,7 @@ _Z = Vector((0, 0, 1))
 _MAX_ISLANDS = 1800
 _CONTACT_M = .035
 _GROUND_TOLERANCE_M = .03
+MAX_OBJECT_LIFT_M = 2.5
 
 
 @dataclass(frozen=True)
@@ -214,7 +215,7 @@ def _change(coords, unit, soil, water, units, *, explicit=False):
     if not samples:
         return 0, 'no_footing'
     depth = scatter_ground.EXPLICIT_DOWNWARD_REACH_M if explicit else scatter_ground._MAX_SHIFT_M
-    rise = scatter_ground.EXPLICIT_UPWARD_REACH_M if explicit else scatter_ground._MAX_SHIFT_M
+    rise = MAX_OBJECT_LIFT_M
     hits = [scatter_ground._terrain_height(soil, water, point, units, depth_m=depth, rise_m=rise) for point in samples]
     # Terrain ambiguities, water and steep ramps are kept for manual review.
     differences = [(z - point.z, reason) for point, (z, reason) in zip(samples, hits) if z is not None]

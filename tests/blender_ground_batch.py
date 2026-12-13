@@ -6,7 +6,7 @@ import sys
 import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from blendrelay_blender import ground_batch
+from blendrelay_blender import game_assets, ground_batch
 
 FACES = ((3, 2, 1, 0), (4, 5, 6, 7), (0, 1, 5, 4),
          (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7))
@@ -43,6 +43,46 @@ def fixture():
 
 def coords(obj):
     return tuple(tuple(v.co) for v in obj.data.vertices)
+
+
+def verify_buried_objects(context):
+    ground = box_mesh('Terrain buried-asset pad', [(0, 36, -.35, 16, 4, .35)])
+    pole = box_mesh('Buried pole', [(1, 37, -.5, .10, .10, 1)])
+    joined = box_mesh('Mixed buried and floating poles', [(4, 37, -.5, .10, .10, 1),
+                                                          (6, 37, .50, .10, .10, 1)])
+    foundation = box_mesh('Cabin foundation', [(9, 37, -.5, 3, 2, .4)])
+    roof = box_mesh('Cabin roof', [(9, 37, 1.2, 3, 2, .2)])
+    root = bpy.data.objects.new('Cabin asset', None)
+    context.scene.collection.objects.link(root)
+    root[game_assets.ROOT_KEY] = True
+    foundation.parent = roof.parent = root
+    targets = (pole, joined, root)
+    initial_coords = coords(joined)
+
+    # Both automatic detection and a chosen ground can lift the same buried
+    # parts, and lower a neighboring disconnected part in the very same mesh.
+    for surface in (None, ground):
+        pole.location.z = root.location.z = 0
+        for vertex, point in zip(joined.data.vertices, initial_coords):
+            vertex.co = point
+        joined.data.update()
+        plan = ground_batch.build_batch(context, targets, ground=surface, protect_connections=True)
+        assert plan.to_apply == 4 and not plan.reasons, plan.reasons
+        assert {item.obj: round(item.movement.z, 4) for item in plan.plans} == {pole: .50, root: .50}
+        assert sorted(round(item.delta_z, 4) for parts in plan.parts for item in parts.items) == [-.50, .50]
+        before = tuple(roof.matrix_world.translation)
+        assert ground_batch.apply_batch(context, plan) == 4
+        assert abs(roof.matrix_world.translation.z - before[2] - .50) < .001
+        assert abs(min((pole.matrix_world @ vertex.co).z for vertex in pole.data.vertices)) < .001
+        followup = ground_batch.build_batch(context, targets, ground=surface)
+        assert followup.already == 4 and not followup.to_apply and not followup.reasons
+
+    box_mesh('Terrain lower floor', [(0, 42, -.2, 4, 2, .2)])
+    box_mesh('Terrain overhead floor', [(0, 42, 1.5, 4, 2, .2)])
+    supported = box_mesh('Pole under floor', [(1, 43, 0, .12, .12, 1)])
+    unchanged = ground_batch.build_batch(context, (supported,))
+    assert unchanged.already == 1 and not unchanged.to_apply and not unchanged.reasons
+    print('PASS automatic and explicit grounding lift buried rigid and joined assets; overhead floor ignored')
 
 
 def verify():
@@ -117,6 +157,7 @@ def verify():
     assert coords(waterside) == before[0] and coords(flooded) == before[1]
     assert coords(loose)[:8] == before[2][:8] and abs(min(v.co.z for v in loose.data.vertices[8:])) < .001
     assert abs(min((elevated.matrix_world @ v.co).z for v in elevated.data.vertices) - 1.6) < .001
+    verify_buried_objects(context)
     print('PASS automatic shore check keeps wet crates still and moves only dry parts')
     print('PASS 10 loose pieces, linked mesh isolation, attached stack, partial footing, protected context')
 
