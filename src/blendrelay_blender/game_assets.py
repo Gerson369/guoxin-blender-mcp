@@ -14,6 +14,9 @@ from .localization import tr
 
 ROOT_KEY = 'blendrelay_game_asset'
 MEMBERS_KEY = 'blendrelay_game_asset_members'
+# These modifiers operate on local geometry and commute with a translation of that geometry.
+RECENTER_MODIFIERS = frozenset({'BEVEL', 'SOLIDIFY'})
+ORIGIN_TOLERANCE = 1e-4
 
 # Longer phrases are ordered before their generic forms, such as 门扇 before 门.
 ROLES = {
@@ -182,13 +185,34 @@ def move_root_origin(root, point, view_layer):
         child.matrix_parent_inverse = compensation @ child.matrix_parent_inverse
 
 
-def move_mesh_origin(obj, center):
-    """Rebase one mesh without changing its appearance or other users of its data."""
-    if obj.data.users > 1 or obj.data.library:
-        obj.data = obj.data.copy()
-    obj.data.transform(Matrix.Translation(-center), shape_keys=True)
-    obj.data.update()
-    obj.location += obj.matrix_world.to_3x3() @ center
+def mesh_can_recenter(obj):
+    return (obj.type == 'MESH' and obj.data is not None and len(obj.data.vertices) > 0
+            and obj.library is None and obj.override_library is None
+            and not obj.constraints and not obj.animation_data and not obj.rigid_body
+            and (obj.parent is None or obj.parent_type == 'OBJECT')
+            and all(child.parent_type == 'OBJECT' for child in obj.children)
+            and all(modifier.type in RECENTER_MODIFIERS for modifier in obj.modifiers)
+            and part_name(obj.name)[1] != 'movable')
+
+
+def move_mesh_origin(obj, center, converted):
+    """Rebase a mesh, reusing the same rebased data for compatible instances."""
+    data = obj.data
+    key = (data.as_pointer(), tuple(center))
+    if key in converted:
+        obj.data = converted[key]
+    else:
+        if data.users > 1 or data.library:
+            data = data.copy()
+            obj.data = data
+            converted[key] = data
+        data.transform(Matrix.Translation(-center), shape_keys=True)
+        data.update()
+
+    shift = Matrix.Translation(-center)
+    obj.location += obj.matrix_basis.to_3x3() @ center
+    for child in obj.children:
+        child.matrix_parent_inverse = shift @ child.matrix_parent_inverse
 
 
 def select_object(context, obj):
@@ -425,67 +449,90 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
     bl_description = 'Move the origin, transform gizmo, and 3D cursor to the foundation centre or mesh centre'
     bl_options = {'UNDO'}
 
+    all_models: bpy.props.BoolProperty(name='All models', default=False, options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, _context, properties):
+        if properties.all_models:
+            return tr('Set origins across the current scene while keeping the model positions and door and window pivots')
+        return tr(cls.bl_description)
+
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(context.selected_objects)
+        return context.mode == 'OBJECT' and context.scene is not None
 
     def execute(self, context):
         from . import asset_check
 
         view = context.view_layer
         view.update()
-        objects = dict.fromkeys(asset_root(obj) or obj for obj in context.selected_objects)
-        roots, processed, changed, centered, skipped = [], [], 0, 0, 0
+        source = context.scene.objects if self.all_models else context.selected_objects
+        if not source:
+            self.report({'WARNING'}, tr('Select a model to set its center cursor.'))
+            return {'CANCELLED'}
+        objects = dict.fromkeys(asset_root(obj) or obj for obj in source
+                                if not self.all_models or obj.type == 'MESH' or obj.get(ROOT_KEY))
+        roots, processed = [], set()
+        changed = centered = protected = skipped = 0
+        converted = {}
+        depsgraph = context.evaluated_depsgraph_get()
         for obj in objects:
             if obj.get(ROOT_KEY):
-                if (obj.parent or obj.constraints or obj.animation_data or obj.library or obj.override_library
+                if (obj.name not in view.objects or obj.parent or obj.constraints or obj.animation_data
+                        or obj.library or obj.override_library
                         or abs(obj.matrix_world.to_3x3().determinant()) < 1e-12):
                     skipped += 1
                     continue
-                members = (child for child in obj.children_recursive if child.type == 'MESH')
-                foundation = find_foundation(obj, tuple(members))
+                members = tuple(child for child in obj.children_recursive if child.type == 'MESH')
+                foundation = find_foundation(obj, members)
                 if not foundation:
                     skipped += 1
                     continue
                 point = foundation_center(foundation, obj.matrix_world)
                 roots.append(obj)
-                processed.append(obj)
-                if (point - obj.matrix_world.translation).length <= 1e-5:
+                processed.add(obj)
+                if (point - obj.matrix_world.translation).length <= ORIGIN_TOLERANCE:
                     centered += 1
                     continue
                 move_root_origin(obj, point, view)
             else:
-                if (not eligible(obj) or obj.modifiers or obj.children
-                        or part_name(obj.name)[1] == 'movable'):
+                if obj.type == 'MESH' and part_name(obj.name)[1] == 'movable':
+                    protected += 1
+                    continue
+                if not mesh_can_recenter(obj):
                     skipped += 1
                     continue
-                corners = [Vector(corner) for corner in obj.bound_box]
+                bounds_obj = obj.evaluated_get(depsgraph) if obj.modifiers and obj.name in view.objects else obj
+                corners = [Vector(corner) for corner in bounds_obj.bound_box]
                 center = sum(corners, Vector()) / len(corners)
-                processed.append(obj)
-                if center.length <= 1e-5:
+                processed.add(obj)
+                if center.length <= ORIGIN_TOLERANCE:
                     centered += 1
                     continue
-                move_mesh_origin(obj, center)
+                move_mesh_origin(obj, center, converted)
             changed += 1
 
-        if not changed and not centered:
+        if not processed:
             self.report({'WARNING'}, tr('No safe origin could be inferred for the selection.'))
             return {'CANCELLED'}
         view.update()
         active = view.objects.active
         active = (asset_root(active) or active) if active else None
-        if active not in processed:
-            active = processed[0]
-        if len(objects) == 1:
-            select_object(context, active)
-        else:
-            active.select_set(True)
-            view.objects.active = active
-        context.scene.tool_settings.transform_pivot_point = 'ACTIVE_ELEMENT'
-        context.scene.cursor.location = active.matrix_world.translation
+        if not self.all_models and active not in processed:
+            active = next(obj for obj in objects if obj in processed)
+        if active in processed:
+            if not self.all_models and len(objects) == 1:
+                select_object(context, active)
+            else:
+                active.select_set(True)
+                view.objects.active = active
+            context.scene.tool_settings.transform_pivot_point = 'ACTIVE_ELEMENT'
+            context.scene.cursor.location = active.matrix_world.translation
         asset_check.refresh_report(context, roots)
         message = tr('Origins adjusted: {changed} · Already centred: {centred} · Skipped: {skipped}',
                      changed=changed, centred=centered, skipped=skipped)
+        if protected:
+            message += ' · ' + tr('Door/window pivots kept: {count}', count=protected)
         self.report({'INFO' if not skipped else 'WARNING'}, message)
         return {'FINISHED'}
 
@@ -496,6 +543,9 @@ def draw_actions(layout, context, *, in_panel=False):
     layout.operator(BR_OT_OrganizeGameAsset.bl_idname,
                     text=tr('Select Whole Asset' if root else 'Organize as Game Asset'), icon='OUTLINER_OB_EMPTY')
     layout.operator(BR_OT_RecenterGameAsset.bl_idname, text=tr('Set Center Cursor'), icon='PIVOT_BOUNDBOX')
+    if in_panel:
+        layout.operator(BR_OT_RecenterGameAsset.bl_idname, text=tr('Set Center Cursors for All Models'),
+                        icon='OBJECT_DATA').all_models = True
     if root:
         if in_panel:
             layout.operator(asset_check.BR_OT_CheckGameAsset.bl_idname, text=tr('Check Game Asset'), icon='VIEWZOOM')
