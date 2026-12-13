@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 import bpy
+from .localization import tr, tr_template
 from mathutils import Vector
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, StringProperty, EnumProperty, IntProperty, FloatProperty, CollectionProperty
@@ -219,7 +220,7 @@ _MODEL_ITEMS = {
 
 
 def _enum_items(agent, models):
-    items = [(MODEL_DEFAULT, 'CLI default', f'Use the model configured by {agent}', 'AUTO', 0)]
+    items = [(MODEL_DEFAULT, 'CLI default', tr('Use the model configured by {agent}', agent=agent), 'AUTO', 0)]
     seen = {MODEL_DEFAULT, MODEL_CUSTOM}
     for model_id, display_name, description in models:
         if model_id and model_id not in seen:
@@ -1654,7 +1655,7 @@ class BR_OT_VerifyAndFix(bpy.types.Operator):
                     "Take a final screenshot to confirm the repair."
                 )
             start_agent(context, prompt_override=verify_prompt)
-            self.report({'INFO'}, 'AI Visual Verification & Repair task launched')
+            self.report({'INFO'}, tr('AI Visual Verification & Repair task launched'))
         except Exception as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
@@ -1841,7 +1842,7 @@ class BR_OT_RefreshModels(bpy.types.Operator):
 
     def execute(self, context):
         refresh_models_async()
-        self.report({'INFO'}, 'Refreshing model list…')
+        self.report({'INFO'}, tr('Refreshing model list…'))
         return {'FINISHED'}
 
 class BR_OT_AttachReferenceImage(bpy.types.Operator):
@@ -1862,11 +1863,10 @@ class BR_OT_AttachReferenceImage(bpy.types.Operator):
             dropped = [Path(bpy.path.abspath(self.filepath))] if self.filepath else []
         found = [item for item in dropped if item.is_file()]
         if not found:
-            self.report({'WARNING'}, 'No image file to attach')
+            self.report({'WARNING'}, tr('No image file to attach'))
             return {'CANCELLED'}
         added, all_paths = add_reference_images(context, found)
-        ai_editor.focus_prompt(context)  # Dropped on the chat: carry on typing the message.
-        self.report({'INFO'}, f'Attached {added} image(s); {len(all_paths)} total')
+        self.report({'INFO'}, tr('Attached {count} image(s); {total} total', count=added, total=len(all_paths)))
         return {'FINISHED'}
 
 
@@ -1900,7 +1900,7 @@ class BR_OT_BrowseReferenceImage(bpy.types.Operator):
         if not selected:
             return {'CANCELLED'}
         added, all_paths = add_reference_images(context, selected)
-        self.report({'INFO'}, f'Attached {added} image(s); {len(all_paths)} total')
+        self.report({'INFO'}, tr('Attached {count} image(s); {total} total', count=added, total=len(all_paths)))
         return {'FINISHED'}
 
 
@@ -1956,9 +1956,9 @@ class BR_OT_DrawSketch(bpy.types.Operator):
     bl_idname='blendrelay.draw_viewport_sketch';bl_label='Draw viewport sketch'
     bl_description='Draw freehand notes in the 3D Viewport; they are included in the next AI agent prompt and scene inspection'
     def invoke(self,context,event):
-        if context.area.type!='VIEW_3D':self.report({'ERROR'},'Open the operator from a 3D Viewport');return {'CANCELLED'}
+        if context.area.type!='VIEW_3D':self.report({'ERROR'},tr('Open the operator from a 3D Viewport'));return {'CANCELLED'}
         self.area=context.area;self.stroke=[];self.hits=[];context.window.cursor_modal_set('CROSSHAIR')
-        context.window_manager.modal_handler_add(self);self.report({'INFO'},'Draw with left mouse. Press Enter or right-click when finished.');return {'RUNNING_MODAL'}
+        context.window_manager.modal_handler_add(self);self.report({'INFO'},tr('Draw with left mouse. Press Enter or right-click when finished.'));return {'RUNNING_MODAL'}
     def point(self,event):
         region=next((r for r in self.area.regions if r.type=='WINDOW'),None)
         if region is None:return None
@@ -2035,7 +2035,7 @@ class BR_OT_RestoreVersion(bpy.types.Operator):
         process = STATE.get('agent_process') or STATE.get('codex_process')
         if process and process.poll() is None:
             # It would open a copy under the running task; stop the task first, as for Undo.
-            self.report({'WARNING'}, 'Stop the task before restoring a version')
+            self.report({'WARNING'}, tr('Stop the task before restoring a version'))
             return {'CANCELLED'}
         try:
             # Opens a working copy; the panel then offers to replace the saved file with it.
@@ -2052,11 +2052,11 @@ def draw_working_copy_banner(layout):
         return
     box = layout.box()
     box.alert = True
-    box.label(text='This is a restored working copy', icon='ERROR')
-    box.label(text='Ctrl+S saves this copy, not your file.')
+    box.label(text=tr('This is a restored working copy'), icon='ERROR')
+    box.label(text=tr('Ctrl+S saves this copy, not your file.'))
     original = general.working_copy_origin()  # This copy's own file, never another project's.
     # Opens Save As on that file, so the destination is shown before anything is replaced.
-    op = box.operator('wm.save_as_mainfile', text=f'Replace {Path(original).name}…' if original else 'Save As…',
+    op = box.operator('wm.save_as_mainfile', text=tr('Replace {filename}…', filename=Path(original).name) if original else tr('Save As…'),
                       icon='FILE_TICK')
     if original:
         op.filepath = original
@@ -2078,7 +2078,7 @@ class BR_OT_LocateAgent(bpy.types.Operator):
         prop = AGENT_PATHS.get(agent, ('', None))[0]
         chosen = Path(bpy.path.abspath(self.filepath)) if self.filepath else None
         if not prop or chosen is None or not chosen.is_file():
-            self.report({'WARNING'}, 'Choose the program file')
+            self.report({'WARNING'}, tr('Choose the program file'))
             return {'CANCELLED'}
         setattr(context.scene, prop, str(chosen))
         from . import setup_check
@@ -2133,7 +2133,7 @@ class BR_OT_UndoTurn(bpy.types.Operator):
     def execute(self, context):
         process = STATE.get('agent_process') or STATE.get('codex_process')
         if process and process.poll() is None:
-            self.report({'WARNING'}, 'Stop the task before undoing')
+            self.report({'WARNING'}, tr('Stop the task before undoing'))
             return {'CANCELLED'}
         version_id = self.version_id
         # Only the open file, and only while it has this one scene (see general.undo_saves_to).
@@ -2184,13 +2184,13 @@ class BR_OT_NewConversation(bpy.types.Operator):
     def execute(self, context):
         process = STATE.get('agent_process') or STATE.get('codex_process')
         if process and process.poll() is None:
-            self.report({'WARNING'}, 'Wait for the current task to finish')
+            self.report({'WARNING'}, tr('Wait for the current task to finish'))
             return {'CANCELLED'}
         workspace = context.scene.get('blendrelay_workspace_id')
         if workspace:
             root = Path(STATE['root'] or context.scene.blendrelay_runtime_dir)
             conversation.save(general.workspace_root(root, context.scene) / 'conversations' / 'state.json', context.scene.blendrelay_agent_backend, None)
-        self.report({'INFO'}, 'The next prompt will start a new conversation')
+        self.report({'INFO'}, tr('The next prompt will start a new conversation'))
         return {'FINISHED'}
 
 
@@ -2221,12 +2221,12 @@ class BR_OT_ClearStoredData(bpy.types.Operator):
     def draw(self, context):
         layout = self.layout
         col = layout.column()
-        col.label(text='Permanently delete this scene workspace?', icon='QUESTION')
+        col.label(text=tr('Permanently delete this scene workspace?'), icon='QUESTION')
         box = col.box()
-        box.label(text='• Scene version checkpoints & .blend snapshots', icon='RECOVER_LAST')
-        box.label(text='• AI generation logs & prompts', icon='FILE_TEXT')
-        box.label(text='• Viewport sketches & focused view images', icon='IMAGE_DATA')
-        box.label(text='Other scene workspaces and runtime audit logs are preserved', icon='INFO')
+        box.label(text=tr('• Scene version checkpoints & .blend snapshots'), icon='RECOVER_LAST')
+        box.label(text=tr('• AI generation logs & prompts'), icon='FILE_TEXT')
+        box.label(text=tr('• Viewport sketches & focused view images'), icon='IMAGE_DATA')
+        box.label(text=tr('Other scene workspaces and runtime audit logs are preserved'), icon='INFO')
         col.separator()
         col.prop(self, 'include_assets')
 
@@ -2245,7 +2245,7 @@ class BR_OT_ClearStoredData(bpy.types.Operator):
         try:
             general.clear_stored_data(root, include_assets=self.include_assets)
         except Exception as err:
-            self.report({'WARNING'}, f'Partial clear: {err}')
+            self.report({'WARNING'}, tr('Partial clear: {error}', error=err))
 
         # 3. Reset in-memory STATE in Blender
         STATE['versions'] = []
@@ -2260,7 +2260,7 @@ class BR_OT_ClearStoredData(bpy.types.Operator):
         # 4. Refresh UI
         refresh_versions()
         redraw()
-        self.report({'INFO'}, 'Current scene workspace has been cleared.')
+        self.report({'INFO'}, tr('Current scene workspace has been cleared.'))
         return {'FINISHED'}
 
 
@@ -2317,7 +2317,7 @@ class BR_PT_Main(bpy.types.Panel):
         header_row.label(text='BlendRelay', icon='AUTO')
         header_row.operator(
             'blendrelay.toggle_viewport_hud',
-            text='HUD',
+            text=tr('HUD'),
             icon='WINDOW',
             depress=getattr(scene, 'blendrelay_show_viewport_hud', False),
         )
@@ -2330,14 +2330,14 @@ class BR_PT_Main(bpy.types.Panel):
 
         conn_row = layout.row(align=True)
         if STATE.get('connection') and STATE.get('online'):
-            conn_row.label(text='Connected', icon='CHECKMARK')
+            conn_row.label(text=tr('Connected'), icon='CHECKMARK')
             conn_row.operator('blendrelay.refresh', text='', icon='FILE_REFRESH')
             conn_row.operator('blendrelay.disconnect', text='', icon='X')
         else:
             # One steady state while reconnect attempts run every few seconds;
             # the runtime starts with the next agent run or the Connect button.
-            conn_row.label(text='Waiting for runtime…', icon='TIME')
-            conn_row.operator('blendrelay.refresh', text='Connect', icon='PLAY')
+            conn_row.label(text=tr('Waiting for runtime…'), icon='TIME')
+            conn_row.operator('blendrelay.refresh', text=tr('Connect'), icon='PLAY')
         if viewport_hud.has_console_toggle():
             conn_row.operator('wm.console_toggle', text='', icon='CONSOLE')
 
@@ -2362,12 +2362,12 @@ class BR_PT_Main(bpy.types.Panel):
                 task_row = task_box.row(align=True)
                 task_row.scale_y = 1.3
                 task_row.alert = True
-                task_row.label(text=f'⚡ {agent_name} is generating…', icon='TIME')
-                task_row.operator('blendrelay.cancel_agent', text='Cancel', icon='CANCEL')
+                task_row.label(text=tr('⚡ {agent} is generating…', agent=agent_name), icon='TIME')
+                task_row.operator('blendrelay.cancel_agent', text=tr('Cancel'), icon='CANCEL')
             # Prompt Card
             prompt_card = layout.box()
             p_header = prompt_card.row(align=True)
-            p_header.label(text='Prompt', icon='TEXT')
+            p_header.label(text=tr('Prompt'), icon='TEXT')
             if scene.blendrelay_codex_prompt:
                 p_header.operator('blendrelay.clear_prompt', text='', icon='X', emboss=False)
 
@@ -2382,15 +2382,15 @@ class BR_PT_Main(bpy.types.Panel):
                             'OPENCODE': 'opencode'}[agent]
             model_prop = f'blendrelay_{model_prefix}_model'
             custom_prop = f'blendrelay_{model_prefix}_model_custom'
-            engine_card.prop(scene, model_prop, text='Model')
+            engine_card.prop(scene, model_prop, text=tr('Model'))
             if getattr(scene, model_prop, MODEL_DEFAULT) == MODEL_CUSTOM:
-                engine_card.prop(scene, custom_prop, text='Custom model')
+                engine_card.prop(scene, custom_prop, text=tr('Custom model'))
 
             # Reference images stay on one row until images are attached.
             ref_images = reference_images(scene)
             i_head = layout.row(align=True)
-            i_head.label(text=f'References ({len(ref_images)})', icon='IMAGE_DATA')
-            i_head.operator('blendrelay.browse_reference_image', text='Add', icon='ADD')
+            i_head.label(text=tr('References ({count})', count=len(ref_images)), icon='IMAGE_DATA')
+            i_head.operator('blendrelay.browse_reference_image', text=tr('Add'), icon='ADD')
             i_head.operator('blendrelay.paste_reference_image', text='', icon='PASTEDOWN')
             if ref_images:
                 i_head.operator('blendrelay.clear_reference_image', text='', icon='X', emboss=False)
@@ -2407,21 +2407,22 @@ class BR_PT_Main(bpy.types.Panel):
 
             budget_box = layout.box()
             profile_row = budget_box.row(align=True)
-            profile_row.label(text='Profile', icon='SETTINGS')
+            profile_row.label(text=tr('Profile'), icon='SETTINGS')
             profile_row.prop(scene, 'blendrelay_resource_mode', text='')
             options_row = budget_box.row(align=True)
-            options_row.prop(scene, 'blendrelay_output_quality', text='Quality')
+            options_row.prop(scene, 'blendrelay_output_quality', text=tr('Quality'))
             options_row.prop(scene, 'blendrelay_permission_mode', text='')
             limits = workflow.profile(scene.blendrelay_resource_mode, scene.blendrelay_output_quality)
             budget_box.label(
-                text=f"{limits['initial_calls']} calls · {limits['initial_edits']} edits → "
-                     f"{limits['max_calls']} · {limits['max_edits']} max",
+                text=tr('{calls} calls · {edits} edits → {max_calls} · {max_edits} max',
+                        calls=limits['initial_calls'], edits=limits['initial_edits'],
+                        max_calls=limits['max_calls'], max_edits=limits['max_edits']),
                 icon='INFO',
             )
 
             row = layout.row(align=True)
-            row.prop(scene, 'blendrelay_continue_conversation', text='Continue', toggle=True)
-            row.operator('blendrelay.new_conversation', text='New', icon='FILE_NEW')
+            row.prop(scene, 'blendrelay_continue_conversation', text=tr('Continue'), toggle=True)
+            row.operator('blendrelay.new_conversation', text=tr('New'), icon='FILE_NEW')
 
             usage = STATE.get('last_usage', {})
             if usage:
@@ -2430,58 +2431,58 @@ class BR_PT_Main(bpy.types.Panel):
                 input_tokens = summary.get('input_tokens', 0)
                 output_tokens = summary.get('output_tokens', 0)
                 tool_calls = sum(usage.get('tool_calls_by_stage', {}).values())
-                card.label(text=f'Last run: {input_tokens:,} in · {output_tokens:,} out · {tool_calls} tools', icon='INFO')
+                card.label(text=tr('Last run: {incoming} in · {outgoing} out · {calls} tools', incoming=f'{input_tokens:,}', outgoing=f'{output_tokens:,}', calls=tool_calls), icon='INFO')
                 cache_tokens = summary.get('cache_read_tokens', summary.get('cached_input_tokens'))
                 if cache_tokens:
-                    card.label(text=f'Cache read: {cache_tokens:,}')
+                    card.label(text=tr('Cache read: {count}', count=f'{cache_tokens:,}'))
                 if usage.get('warnings'):
-                    card.label(text='Repeated requests; see .usage.json', icon='ERROR')
+                    card.label(text=tr('Repeated requests; see .usage.json'), icon='ERROR')
 
             # Target Scope Card
             scope_card = layout.box()
             sc_header = scope_card.row(align=True)
-            sc_header.label(text='Mesh Selection' if context.mode == 'EDIT_MESH' else 'Target Scope', icon='EDITMODE_HLT' if context.mode == 'EDIT_MESH' else 'OBJECT_DATAMODE')
+            sc_header.label(text=tr('Mesh Selection') if context.mode == 'EDIT_MESH' else tr('Target Scope'), icon='EDITMODE_HLT' if context.mode == 'EDIT_MESH' else 'OBJECT_DATAMODE')
             num_sel = len(context.selected_objects)
             if context.mode == 'EDIT_MESH':
                 meshes = [obj.data for obj in context.objects_in_mode_unique_data if obj.type == 'MESH']
                 counts = [sum(getattr(mesh, prop, 0) for mesh in meshes) for prop in ('total_vert_sel', 'total_edge_sel', 'total_face_sel')]
-                sc_header.label(text=f'{counts[0]} V / {counts[1]} E / {counts[2]} F')
+                sc_header.label(text=tr('{vertices} V / {edges} E / {faces} F', vertices=counts[0], edges=counts[1], faces=counts[2]))
             else:
-                sc_header.label(text=f'({num_sel} selected)')
+                sc_header.label(text=tr('({count} selected)', count=num_sel))
 
             sc_row = scope_card.row(align=True)
-            sc_row.prop(scene, 'blendrelay_only_selected', text='Only selected geometry' if context.mode == 'EDIT_MESH' else 'Only selected objects', toggle=True)
+            sc_row.prop(scene, 'blendrelay_only_selected', text=tr('Only selected geometry') if context.mode == 'EDIT_MESH' else tr('Only selected objects'), toggle=True)
 
             # Verification and primary actions
             ver_row = layout.row(align=True)
-            ver_row.prop(scene, 'blendrelay_auto_verify', text='Auto Verify', icon='VIEWZOOM', toggle=True)
-            ver_row.operator('blendrelay.verify_and_fix', text='Verify', icon='IMAGE_DATA')
+            ver_row.prop(scene, 'blendrelay_auto_verify', text=tr('Auto Verify'), icon='VIEWZOOM', toggle=True)
+            ver_row.operator('blendrelay.verify_and_fix', text=tr('Verify'), icon='IMAGE_DATA')
 
             cta_row = layout.row(align=True)
             cta_row.scale_y = 1.3
-            cta_row.operator('blendrelay.send_to_agent', text=f'Generate with {agent_name}', icon='PLAY')
+            cta_row.operator('blendrelay.send_to_agent', text=tr('Generate with {agent}', agent=agent_name), icon='PLAY')
 
             last_log = STATE.get('agent_log') or STATE.get('codex_log')
             if last_log and Path(last_log).exists():
-                layout.label(text=f'Log: {Path(last_log).name[:28]}', icon='FILE_TEXT')
+                layout.label(text=tr('Log: {file}', file=Path(last_log).name[:28]), icon='FILE_TEXT')
 
         # ── TAB: SKETCH ─────────────────────────────────────────────────────
         elif tab == 'SKETCH':
             sketch_box = layout.box()
             sketch_data = sketch.payload(context.scene)
             s_header = sketch_box.row(align=True)
-            s_header.label(text='Viewport Sketching', icon='BRUSH_DATA')
-            s_header.label(text=f'{sketch_data["stroke_count"]} strokes')
+            s_header.label(text=tr('Viewport Sketching'), icon='BRUSH_DATA')
+            s_header.label(text=tr('{count} strokes', count=sketch_data['stroke_count']))
 
             if sketch_data['hit_objects']:
                 hits_str = ', '.join(sketch_data['hit_objects'][:4])
-                sketch_box.label(text=f'Targeting: {hits_str}', icon='RESTRICT_SELECT_OFF')
+                sketch_box.label(text=tr('Targeting: {objects}', objects=hits_str), icon='RESTRICT_SELECT_OFF')
 
             btn_row = sketch_box.row(align=True)
             btn_row.scale_y = 1.1
-            btn_row.operator('blendrelay.draw_viewport_sketch', text='Draw Stroke', icon='BRUSH_DATA')
-            btn_row.operator('blendrelay.new_viewport_sketch', text='New', icon='FILE_NEW')
-            btn_row.operator('blendrelay.clear_viewport_sketch', text='Clear', icon='TRASH')
+            btn_row.operator('blendrelay.draw_viewport_sketch', text=tr('Draw Stroke'), icon='BRUSH_DATA')
+            btn_row.operator('blendrelay.new_viewport_sketch', text=tr('New'), icon='FILE_NEW')
+            btn_row.operator('blendrelay.clear_viewport_sketch', text=tr('Clear'), icon='TRASH')
 
             if STATE.get('sketch_viewport'):
                 sketch_box.label(text='Snapshot: ' + Path(STATE['sketch_viewport']).name, icon='IMAGE_DATA')
@@ -2493,16 +2494,16 @@ class BR_PT_Main(bpy.types.Panel):
         elif tab == 'HISTORY':
             hist_box = layout.box()
             h_row = hist_box.row(align=True)
-            h_row.label(text='Scene Versions', icon='RECOVER_LAST')
-            h_row.label(text=f'{len(STATE["versions"])} saved')
+            h_row.label(text=tr('Scene Versions'), icon='RECOVER_LAST')
+            h_row.label(text=tr('{count} saved', count=len(STATE['versions'])))
 
             create_row = layout.row(align=True)
-            create_row.operator('blendrelay.checkpoint', text='💾 Save Checkpoint', icon='ADD')
+            create_row.operator('blendrelay.checkpoint', text=tr('💾 Save Checkpoint'), icon='ADD')
             create_row.operator('blendrelay.clear_stored_data', text='', icon='TRASH')
 
             if not STATE['versions']:
                 empty_card = layout.box()
-                empty_card.label(text='No checkpoints yet; AI tasks save them automatically.', icon='INFO')
+                empty_card.label(text=tr('No checkpoints yet; AI tasks save them automatically.'), icon='INFO')
             else:
                 list_box = layout.box()
                 for entry in reversed(STATE['versions'][:15]):
@@ -2524,63 +2525,63 @@ class BR_PT_Main(bpy.types.Panel):
             col.use_property_decorate = False
 
             if agent == 'ANTIGRAVITY':
-                col.prop(scene, 'blendrelay_antigravity_model', text='Model')
+                col.prop(scene, 'blendrelay_antigravity_model', text=tr('Model'))
                 if scene.blendrelay_antigravity_model == MODEL_CUSTOM:
-                    col.prop(scene, 'blendrelay_antigravity_model_custom', text='Custom model')
-                col.prop(scene, 'blendrelay_antigravity_path', text='CLI Path')
+                    col.prop(scene, 'blendrelay_antigravity_model_custom', text=tr('Custom model'))
+                col.prop(scene, 'blendrelay_antigravity_path', text=tr('CLI Path'))
             elif agent == 'CODEX':
-                col.prop(scene, 'blendrelay_codex_model', text='Model')
+                col.prop(scene, 'blendrelay_codex_model', text=tr('Model'))
                 if scene.blendrelay_codex_model == MODEL_CUSTOM:
-                    col.prop(scene, 'blendrelay_codex_model_custom', text='Custom model')
-                col.prop(scene, 'blendrelay_codex_path', text='CLI Path')
+                    col.prop(scene, 'blendrelay_codex_model_custom', text=tr('Custom model'))
+                col.prop(scene, 'blendrelay_codex_path', text=tr('CLI Path'))
             elif agent == 'OPENCODE':
-                col.prop(scene, 'blendrelay_opencode_model', text='Model')
+                col.prop(scene, 'blendrelay_opencode_model', text=tr('Model'))
                 if scene.blendrelay_opencode_model == MODEL_CUSTOM:
-                    col.prop(scene, 'blendrelay_opencode_model_custom', text='Custom model')
-                col.prop(scene, 'blendrelay_opencode_path', text='CLI Path')
+                    col.prop(scene, 'blendrelay_opencode_model_custom', text=tr('Custom model'))
+                col.prop(scene, 'blendrelay_opencode_path', text=tr('CLI Path'))
             else:
-                col.prop(scene, 'blendrelay_claude_model', text='Model')
+                col.prop(scene, 'blendrelay_claude_model', text=tr('Model'))
                 if scene.blendrelay_claude_model == MODEL_CUSTOM:
-                    col.prop(scene, 'blendrelay_claude_model_custom', text='Custom model')
-                col.prop(scene, 'blendrelay_claude_path', text='CLI Path')
+                    col.prop(scene, 'blendrelay_claude_model_custom', text=tr('Custom model'))
+                col.prop(scene, 'blendrelay_claude_path', text=tr('CLI Path'))
             model_status = STATE.get('model_status')
             if model_status:
-                col.label(text=model_status[:48], icon='INFO')
+                col.label(text=tr_template(model_status)[:48], icon='INFO')
 
             permissions_box = layout.box()
             permission_row = permissions_box.row(align=True)
-            permission_row.label(text='Permissions', icon='LOCKED')
+            permission_row.label(text=tr('Permissions'), icon='LOCKED')
             permission_row.prop(scene, 'blendrelay_permission_mode', text='')
-            permissions_box.prop(scene, 'blendrelay_allow_python_execution', text='Allow Python execution')
+            permissions_box.prop(scene, 'blendrelay_allow_python_execution', text=tr('Allow Python execution'))
             if agent == 'ANTIGRAVITY':
-                permissions_box.prop(scene, 'blendrelay_allow_antigravity_mcp', text='Allow MCP tools')
-            permissions_box.prop(scene, 'blendrelay_unattended_agent_permissions', text='Allow unattended CLI')
+                permissions_box.prop(scene, 'blendrelay_allow_antigravity_mcp', text=tr('Allow MCP tools'))
+            permissions_box.prop(scene, 'blendrelay_unattended_agent_permissions', text=tr('Allow unattended CLI'))
 
             hud_box = layout.box()
             hud_header = hud_box.row(align=True)
-            hud_header.label(text='Viewport HUD', icon='WINDOW')
-            hud_header.prop(scene, 'blendrelay_show_viewport_hud', text='Show', toggle=True)
+            hud_header.label(text=tr('Viewport HUD'), icon='WINDOW')
+            hud_header.prop(scene, 'blendrelay_show_viewport_hud', text=tr('Show'), toggle=True)
             hud_header.operator('blendrelay.reset_hud_transform', text='', icon='LOOP_BACK')
             col_hud = hud_box.column()
             col_hud.use_property_split = True
             col_hud.use_property_decorate = False
-            col_hud.prop(scene, 'blendrelay_hud_adaptive', text='Adaptive Size')
+            col_hud.prop(scene, 'blendrelay_hud_adaptive', text=tr('Adaptive Size'))
             width_row = col_hud.row()
             width_row.enabled = not scene.blendrelay_hud_adaptive
-            width_row.prop(scene, 'blendrelay_hud_width', text='Manual Width (px)')
-            col_hud.prop(scene, 'blendrelay_hud_height', text='Height (px)')
-            col_hud.prop(scene, 'blendrelay_hud_scale', text='Scale', slider=True)
+            width_row.prop(scene, 'blendrelay_hud_width', text=tr('Manual Width (px)'))
+            col_hud.prop(scene, 'blendrelay_hud_height', text=tr('Height (px)'))
+            col_hud.prop(scene, 'blendrelay_hud_scale', text=tr('Scale'), slider=True)
 
             runtime_box = layout.box()
             runtime_header = runtime_box.row(align=True)
-            runtime_header.label(text='Runtime & Storage', icon='NETWORK_DRIVE')
+            runtime_header.label(text=tr('Runtime & Storage'), icon='NETWORK_DRIVE')
             runtime_header.operator('blendrelay.clear_stored_data', text='', icon='TRASH')
             col_rt = runtime_box.column()
             col_rt.use_property_split = True
             col_rt.use_property_decorate = False
-            col_rt.prop(scene, 'blendrelay_runtime_dir', text='Data Directory')
+            col_rt.prop(scene, 'blendrelay_runtime_dir', text=tr('Data Directory'))
             try:
-                col_rt.label(text='Scene: ' + str(general.workspace_root(scene.blendrelay_runtime_dir, scene).relative_to(Path(scene.blendrelay_runtime_dir))), icon='FILE_FOLDER')
+                col_rt.label(text=tr('Scene: ') + str(general.workspace_root(scene.blendrelay_runtime_dir, scene).relative_to(Path(scene.blendrelay_runtime_dir))), icon='FILE_FOLDER')
             except Exception:
                 pass
 
@@ -2613,6 +2614,7 @@ CLASSES = (
     BR_OT_ClearReferenceImage,
     BR_OT_RemoveReferenceImage,
     *( [BR_FH_ImageDrop] if BR_FH_ImageDrop else [] ),
+    viewport_hud.BR_OT_NativePromptInput,
     viewport_hud.AF_OT_ViewportHUDModal,
     BR_PT_Main,
 )

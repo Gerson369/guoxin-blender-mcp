@@ -13,6 +13,7 @@ import re
 import threading
 import time
 import bpy
+from .localization import simplified_chinese, tr, tr_template
 import gpu
 from gpu_extras.batch import batch_for_shader
 from . import agent_stream, chat_images, chat_store, conversation, setup_check
@@ -29,6 +30,7 @@ STATE = {
     'bounds': {},        # region pointer -> hit boxes of the last draw
     'payload': {},       # click key -> data (suggestion text, text to copy)
     'hover': None,
+    'dock_drag': None,
     'pressed': None,     # the control the mouse button went down on
     'scroll': 0.0,       # pixels scrolled up from the newest message
     'scroll_drag': None, # {'region', 'grab'} while the conversation's scrollbar is held
@@ -266,19 +268,19 @@ def activity():
 
 def tool_name(item):
     """A tool call as the chat words it: what the agent said it is for, else the tool's name."""
-    return item.get('label') or agent_stream.tool_title(item['text'])
+    return item.get('label') or tr(agent_stream.tool_title(item['text']))
 
 
 def thinking():
     """'' unless the agent is reasoning right now; then how much so far ("10,600 tokens"), or 'on'."""
     value = _turn.get('thinking') or ''
-    return f'{int(value):,} tokens' if value.isdigit() else value
+    return tr('{count} tokens', count=f'{int(value):,}') if value.isdigit() else value
 
 
 def current_step():
     """What the agent is doing right now: its newest tool call, until it says or does something else."""
     if thinking():
-        return 'Thinking'
+        return tr('Thinking')
     with _lock:
         for item in reversed(_items):
             if item['kind'] == 'tool':
@@ -334,7 +336,7 @@ def _show_chat(key, folder, data):
     items = list(data['items']) if data else []
     if data and data.get('interrupted'):
         # Blender closed, or another file was opened, while the agent was still working.
-        items.append(dict(kind='footer', text='Interrupted', state='stopped', checkpoint=data.get('checkpoint', '')))
+        items.append(dict(kind='footer', text=tr('Interrupted'), state='stopped', checkpoint=data.get('checkpoint', '')))
     with _lock:
         _items[:] = items
         _turn.update(start=0.0, usage='', open=False, checkpoint='', thinking='')
@@ -370,7 +372,7 @@ def _sync_chat(scene):
             with _lock:
                 if _turn['open']:
                     # Its run was stopped when the other file opened; the turn ends in its own chat.
-                    _items.append(dict(kind='footer', text='Interrupted · another scene was opened',
+                    _items.append(dict(kind='footer', text=tr('Interrupted · another scene was opened'),
                                        state='stopped', checkpoint=_turn['checkpoint']))
                     _turn.update(open=False, thinking='')
                     _chat.update(dirty=True, changed=time.time())
@@ -430,13 +432,13 @@ def history_with_sizes(limit=None):
 def open_chat(chat_id):
     """Bring an earlier chat back, with the agent conversation it had."""
     if _running():
-        _flash('Stop the task before opening another chat.')
+        _flash(tr('Stop the task before opening another chat.'))
         return False
     if chat_id == _chat['id']:
         return True
     data = chat_store.load(_chat['folder'], chat_id) if _chat['folder'] else None
     if not data:
-        _flash('That chat is no longer available')
+        _flash(tr('That chat is no longer available'))
         return False
     _save_chat()
     folder = Path(_chat['folder'])
@@ -580,6 +582,7 @@ def _tick():
                     # The node tools have nothing to act on and would cover the chat header.
                     with bpy.context.temp_override(window=window, screen=window.screen, area=area):
                         space.show_region_toolbar = False
+                _ensure_bottom_header(window, area)
                 pointer = area.as_pointer()
                 if pointer not in STATE['areas']:
                     # An editor that has just become a chat starts with its sidebar closed. A node
@@ -852,7 +855,7 @@ def _draw_tile(bounds, key, paths, index, x, y, w, h, s, radius, clip=False, mor
     if state != 'ready':
         _box(x, y, w, h, radius, SURFACE)
         if state == 'failed':
-            hud._draw_text_centered(_fit('Image unavailable', w - 8 * s, 10.5 * s), x, y, w, h,
+            hud._draw_text_centered(_fit(tr('Image unavailable'), w - 8 * s, 10.5 * s), x, y, w, h,
                                     size=10.5 * s, color=FAINT)
     if more:
         _box(x, y, w, h, radius, (0.0, 0.0, 0.0, 0.58))
@@ -897,7 +900,7 @@ def _block_height(block, width, s):
 
 def _status_lines(item, width, s):
     """A status line, wrapped: some (what Undo did to the file) are too long for one line."""
-    return _cached(item, ('status', round(width), round(s, 3)), lambda: _wrap(item['text'], width, 11.5 * s))
+    return _cached(item, ('status', round(width), round(s, 3)), lambda: _wrap(tr_template(item['text']), width, 11.5 * s))
 
 
 def _draw_block(block, x, top, width, s, bounds):
@@ -953,7 +956,7 @@ def _draw_block(block, x, top, width, s, bounds):
         opened = block['live'] or block['key'] in STATE['expanded']
         failed = sum(1 for item in items if not item['ok'])
         count = len(items)
-        label = (f'Using tools · {count}' if block['live'] else f"Used {count} tool{'s' if count != 1 else ''}")
+        label = (tr('Using tools · {count}', count=count) if block['live'] else tr('Used {count} tool{plural}', count=count, plural='s' if count != 1 else ''))
         if count == 1 and not opened:
             # One step says more by its name than by being counted.
             label = _fit(tool_name(items[0]), width - 110 * s, 12 * s)
@@ -969,7 +972,7 @@ def _draw_block(block, x, top, width, s, bounds):
             _lines([(x + 3 * s, mid + 4 * s), (x + 7 * s, mid), (x + 3 * s, mid - 4 * s)], color, 1.5 * s)
         _text(label, x + 16 * s, _baseline(top, 24 * s, 12 * s), 12 * s, color)
         if failed:
-            _text(f'· {failed} failed', x + 16 * s + _measure(label + ' ', 12 * s), _baseline(top, 24 * s, 12 * s),
+            _text(tr('· {failed} failed', failed=failed), x + 16 * s + _measure(label + ' ', 12 * s), _baseline(top, 24 * s, 12 * s),
                   12 * s, BAD)
         if opened:
             shown, hidden = _tool_rows(block)
@@ -977,7 +980,7 @@ def _draw_block(block, x, top, width, s, bounds):
             rows = len(shown) + (1 if hidden else 0)
             _lines([(x + 5 * s, y - 2 * s), (x + 5 * s, y - rows * 20 * s + 4 * s)], BORDER, 1.0)
             if hidden:
-                _text(f'{hidden} earlier', x + 18 * s, _baseline(y, 20 * s, 11.5 * s), 11.5 * s, FAINT)
+                _text(tr('{hidden} earlier', hidden=hidden), x + 18 * s, _baseline(y, 20 * s, 11.5 * s), 11.5 * s, FAINT)
                 y -= 20 * s
             for item in shown:
                 cy = y - 10 * s
@@ -989,7 +992,7 @@ def _draw_block(block, x, top, width, s, bounds):
                 name, room = tool_name(item), width - 40 * s
                 shown = _fit(name, room, 12 * s)
                 _text(shown, x + 32 * s, _baseline(y, 20 * s, 12 * s), 12 * s, TOOL if item['ok'] else BAD)
-                tool = agent_stream.tool_title(item['text'])
+                tool = tr(agent_stream.tool_title(item['text']))
                 used = _measure(shown, 12 * s) + 12 * s
                 if shown == name and name != tool and used + _measure(tool, 11 * s) <= room:
                     # Beside what the call is for, the tool that did it.
@@ -998,7 +1001,7 @@ def _draw_block(block, x, top, width, s, bounds):
     elif kind == 'images':
         paths = block['paths']
         height, tiles, hidden = _picture_layout(paths, width, s)
-        label = ('Looked at the viewport' if len(paths) == 1 else f'Looked at the scene · {len(paths)} views')
+        label = (tr('Looked at the viewport') if len(paths) == 1 else tr('Looked at the scene · {count} views', count=len(paths)))
         _draw_eye(x, top - 12 * s, s, MUTED)
         _text(_fit(label, width - 22 * s, 12 * s), x + 20 * s, _baseline(top, 24 * s, 12 * s), 12 * s, MUTED)
         for index, tx, row, tile_w in tiles:
@@ -1017,9 +1020,9 @@ def _draw_block(block, x, top, width, s, bounds):
         undone = item.get('undone')
         color = FAINT if undone else {'failed': _alpha(BAD, .8), 'stopped': MUTED}.get(item.get('state'), FAINT)
         # Actions sit at the right: Copy the answer, Undo what this turn changed in the scene.
-        actions = [('copy', 'Copy', block.get('copy'))]
+        actions = [('copy', tr('Copy'), block.get('copy'))]
         if not undone:
-            actions.append(('undo', 'Undo', item.get('checkpoint')))
+            actions.append(('undo', tr('Undo'), item.get('checkpoint')))
         right = x + width
         for name, label, payload in actions:
             if not payload:
@@ -1029,7 +1032,7 @@ def _draw_block(block, x, top, width, s, bounds):
                            clip=True, payload=payload)
             _text(label, right - label_w, _baseline(top, 18 * s, 11 * s), 11 * s, TEXT if hover else MUTED)
             right -= label_w + 18 * s
-        text = item['text'] + (' · Undone' if undone else '')
+        text = tr_template(item['text']) + (tr(' · Undone') if undone else '')
         _text(_fit(text, right - x - 6 * s, 11 * s), x, _baseline(top, 18 * s, 11 * s), 11 * s, color)
     elif kind == 'status':
         for index, line in enumerate(_status_lines(block['item'], width, s)):
@@ -1122,10 +1125,10 @@ def _draw_setup(bounds, x, width, bottom, top, s, agent, rows):
     card_h = len(rows) * row_h + 2 * (pad - 6 * s)
     block_h = intro + card_h + 34 * s
     y = bottom + (room + min(block_h, room)) / 2
-    title = _fit(f'Finish setting up {agent}', width, 18 * s)
+    title = _fit(tr('Finish setting up {agent}', agent=agent), width, 18 * s)
     _text(title, x + (width - _measure(title, 18 * s)) / 2, y - 18 * s, 18 * s, WHITE)
     if intro > 40 * s:
-        sub = _fit(f'{agent} needs this before it can work in your scene.', width, 12 * s)
+        sub = _fit(tr('{agent} needs this before it can work in your scene.', agent=agent), width, 12 * s)
         _text(sub, x + (width - _measure(sub, 12 * s)) / 2, y - 42 * s, 12 * s, MUTED)
     card_top = y - intro
     if not rows or card_top - card_h < bottom:
@@ -1140,6 +1143,7 @@ def _draw_setup(bounds, x, width, bottom, top, s, agent, rows):
         # A narrow chat keeps the actions that fit from the first one on: the first is the fix.
         fitting, used = [], 0
         for action, label in row['actions']:
+            label = tr(label)
             button_w = _measure(label, 11.5 * s) + 22 * s
             if fitting and right - used - button_w < x + width * .45:
                 break
@@ -1155,11 +1159,11 @@ def _draw_setup(bounds, x, width, bottom, top, s, agent, rows):
         text_x = x + pad + 18 * s
         text_w = right - text_x - 8 * s
         if row['detail']:
-            _text(_fit(row['label'], text_w, 12.5 * s), text_x, mid + 3 * s, 12.5 * s, TEXT)
-            _text(_fit(row['detail'], text_w, 10.5 * s), text_x, mid - 14 * s, 10.5 * s, MUTED)
+            _text(_fit(tr_template(row['label']), text_w, 12.5 * s), text_x, mid + 3 * s, 12.5 * s, TEXT)
+            _text(_fit(tr_template(row['detail']), text_w, 10.5 * s), text_x, mid - 14 * s, 10.5 * s, MUTED)
         else:
-            _text(_fit(row['label'], text_w, 12.5 * s), text_x, mid - 4 * s, 12.5 * s, TEXT)
-    label = 'Check again'
+            _text(_fit(tr_template(row['label']), text_w, 12.5 * s), text_x, mid - 4 * s, 12.5 * s, TEXT)
+    label = tr('Check again')
     label_w = _measure(label, 11 * s)
     foot = card_top - card_h - 28 * s
     if foot > bottom:
@@ -1182,12 +1186,12 @@ def _draw_welcome(bounds, x, width, bottom, top, s, agent):
     rows = max(0, min(math.ceil(len(SUGGESTIONS) / columns), int((room - intro - 16 * s + gap) / (chip_h + gap))))
     block_h = intro + rows * chip_h + max(0, rows - 1) * gap if rows else 52 * s
     y = bottom + (room + block_h) / 2
-    title = 'What do you want to build?'
+    title = tr('What do you want to build?')
     size = 20 * s if _measure(title, 20 * s) <= width else 15 * s
     _text(title, x + (width - _measure(title, size)) / 2, y - size, size, WHITE)
-    sub = f'{agent} works directly in this scene.'
-    if _measure(sub + ' Describe a change, or start from an idea.', 12 * s) <= width:
-        sub += ' Describe a change, or start from an idea.'
+    sub = tr('{agent} works directly in this scene.', agent=agent)
+    if _measure(sub + tr(' Describe a change, or start from an idea.'), 12 * s) <= width:
+        sub += tr(' Describe a change, or start from an idea.')
     sub = _fit(sub, width, 12 * s)
     _text(sub, x + (width - _measure(sub, 12 * s)) / 2, y - size - 26 * s, 12 * s, MUTED)
     if not rows:
@@ -1195,6 +1199,7 @@ def _draw_welcome(bounds, x, width, bottom, top, s, agent):
     chip_w = (width - (columns - 1) * gap) / columns
     y -= intro
     for index, suggestion in enumerate(SUGGESTIONS[:rows * columns]):
+        suggestion = tr(suggestion)
         cx = x + (index % columns) * (chip_w + gap)
         cy = y - (index // columns) * (chip_h + gap) - chip_h
         hover = _click(bounds, f'sugg:{index}', (cx, cy, chip_w, chip_h), clip=True, payload=suggestion)
@@ -1234,28 +1239,39 @@ def _draw_header(bounds, rw, rh, height, s, running, online):
     pad = 16 * s
     y = rh - height
     mid = y + height / 2
+    from . import ai_workspace
+    brand_x = pad
+    if ai_workspace.dock_areas(bpy.context.window):
+        grip = (pad - 7 * s, mid - 13 * s, 24 * s, 26 * s)
+        hover = _click(bounds, 'dock_grip', grip)
+        if hover or STATE['dock_drag']:
+            _box(*grip, 6 * s, SURFACE_HI)
+        for column in (0, 1):
+            for dot in (-1, 0, 1):
+                hud._draw_circle(pad + column * 4 * s, mid + dot * 4 * s, 1.1 * s, MUTED)
+        brand_x += 18 * s
     # Brand mark and name.
     r = 5 * s
-    bx = pad + r
+    bx = brand_x + r
     gpu.state.blend_set('ALPHA')
     shader = gpu.shader.from_builtin('UNIFORM_COLOR')
     shader.bind()
     shader.uniform_float('color', ACCENT)
     batch_for_shader(shader, 'TRI_FAN', {'pos': [(bx, mid + r), (bx + r, mid), (bx, mid - r), (bx - r, mid)]}).draw(shader)
     gpu.state.blend_set('NONE')
-    name_x = pad + 2 * r + 8 * s
+    name_x = brand_x + 2 * r + 8 * s
     _text('BlendRelay', name_x, _baseline(y + height, height, 14 * s), 14 * s, TEXT)
     left_end = name_x + _measure('BlendRelay', 14 * s)
 
-    buttons = [('new', '+  New chat'), ('history', 'History'), ('settings', 'Settings')]
+    buttons = [('new', tr('+  New chat')), ('history', tr('History')), ('settings', tr('Settings'))]
     if hud.has_console_toggle():
-        buttons.append(('console', 'Console'))
+        buttons.append(('console', tr('Console')))
     width_of = {key: _measure(label, 11.5 * s) + 22 * s for key, label in buttons}
-    more_width = _measure('More', 11.5 * s) + 22 * s
+    more_width = _measure(tr('More'), 11.5 * s) + 22 * s
     shown, hidden = header_buttons([(key, width_of[key]) for key, _ in buttons],
                                    rw - left_end - 2 * pad, 4 * s, more_width)
     STATE['header_hidden'] = bounds['header_hidden'] = hidden
-    buttons = [(key, label) for key, label in buttons if key in shown] + ([('more', 'More')] if hidden else [])
+    buttons = [(key, label) for key, label in buttons if key in shown] + ([('more', tr('More'))] if hidden else [])
     widths = [width_of.get(key, more_width) for key, _ in buttons]
     x = rw - pad
     for (key, label), width in reversed(list(zip(buttons, widths))):
@@ -1265,19 +1281,24 @@ def _draw_header(bounds, rw, rh, height, s, running, online):
 
     if running:
         pulse = .5 + .5 * math.sin(time.monotonic() * 5.0)
-        dot, label = (1.0, 0.72, 0.25, .55 + .45 * pulse), 'Working'
+        dot, label = (1.0, 0.72, 0.25, .55 + .45 * pulse), tr('Working')
     elif not setup_check.ready():
-        dot, label = (1.0, 0.72, 0.25, 1.0), 'Setup needed'
+        dot, label = (1.0, 0.72, 0.25, 1.0), tr('Setup needed')
     elif online:
-        dot, label = GOOD, 'Ready'
+        dot, label = GOOD, tr('Ready')
     else:
-        dot, label = FAINT, 'Starts when you send'
+        dot, label = FAINT, tr('Starts when you send')
     dot_x = left_end + 18 * s
     if running:
         # The header stays in view while the conversation scrolls, so it says what is going on.
         step, room = current_step(), x - 8 * s - (dot_x + 12 * s)
-        if step and room > _measure('Working · ', 11 * s) + 60 * s:
-            label = _fit(f'Working · {step}', room - 2 * s, 11 * s)
+        if step and room > _measure(tr('Working · '), 11 * s) + 60 * s:
+            label = _fit(tr('Working · {step}', step=step), room - 2 * s, 11 * s)
+    drag = STATE['dock_drag']
+    if drag:
+        label = tr(ai_workspace.DOCK_LABELS.get(drag['side'], 'Drag to a workspace edge'))
+    elif STATE['hover'] == 'dock_grip':
+        label = tr('Drag to a workspace edge')
     if dot_x + 10 * s < x:
         hud._draw_circle(dot_x, mid, 3.5 * s, dot)
         if dot_x + 12 * s + _measure(label, 11 * s) < x - 8 * s:
@@ -1286,7 +1307,7 @@ def _draw_header(bounds, rw, rh, height, s, running, online):
 
 def _enum_name(scene, prop, value):
     try:
-        return bpy.types.UILayout.enum_item_name(scene, prop, value) or value
+        return tr(bpy.types.UILayout.enum_item_name(scene, prop, value) or value)
     except (TypeError, ValueError, AttributeError, RuntimeError):
         return value
 
@@ -1299,9 +1320,9 @@ def _model_chip(scene, backend):
     prop = f'blendrelay_{prefix}_model'
     value = getattr(scene, prop, bridge_ui.MODEL_DEFAULT)
     if value == bridge_ui.MODEL_DEFAULT:
-        label = 'Default model'
+        label = tr('Default model')
     elif value == bridge_ui.MODEL_CUSTOM:
-        label = getattr(scene, prop + '_custom', '').strip() or 'Custom model'
+        label = getattr(scene, prop + '_custom', '').strip() or tr('Custom model')
     else:
         label = _enum_name(scene, prop, value)
     return 'scene.' + prop, label.rsplit('/', 1)[-1]
@@ -1323,99 +1344,35 @@ def _chip(bounds, key, x, y, label, s, max_width):
     return width
 
 
-def _draw_composer(bounds, scene, region, x, width, rh, s, running, backend, agent, measure_only=False):
-    """The prompt box. Returns the y of its top edge; with `measure_only` nothing is drawn."""
+def _draw_chat_attachments(bounds, scene, x, width, s, measure_only=False):
+    """Show attachment previews only when the draft has images."""
     from . import bridge_ui
-    size = 13 * s
-    line_h = max(16 * s, max(9, int(size)) + 3 * s)
-    editor = hud._prompt_editor(scene)
-    wrapped = len(wrap_lines(editor.text, max(1, width - 48 * s), lambda value: _measure(value, size)))
-    most = max(2, min(10, int(rh * .38 / line_h)))
-    shown = max(2 if rh > 360 * s else 1, min(most, wrapped))
-    text_h = shown * line_h + 22 * s
-    tool_h = 42 * s
     refs = bridge_ui.reference_images(scene)
-    refs_h = 64 * s if refs else 0
-    hint_h = 20 * s if rh > 380 * s else 0
-    y = 10 * s + hint_h
-    height = tool_h + text_h + refs_h
+    if not refs:
+        return 0
+    y = 8 * s
+    height = 64 * s
     if measure_only:
         return y + height
-    focused = hud.HUD_STATE['typing'] and hud.HUD_STATE.get('text_region') == region.as_pointer()
-    bounds['composer'] = (x, y, width, height)
-    _box(x, y, width, height, 16 * s, SURFACE, _alpha(ACCENT, .85) if focused else BORDER,
-         max(1.0, (1.6 if focused else 1.0) * s))
 
-    # Attached images: thumbnails that open large, each with a remove button.
-    if refs:
-        tile, gap = 52 * s, 8 * s
-        cx, cy = x + 12 * s, y + tool_h + text_h + 4 * s
-        fit = max(1, int((width - 24 * s + gap) // (tile + gap)))
-        shown = refs if len(refs) <= fit else refs[:fit]
-        for index, _path in enumerate(shown):
-            more = len(refs) - fit if (len(refs) > fit and index == fit - 1) else 0
-            bx, by, br = cx + tile - 10 * s, cy + tile - 10 * s, 7.5 * s
-            # Registered before the tile so the remove button wins the click.
-            remove = (not more) and _click(bounds, f'ref:{index}', (bx - br - 2 * s, by - br - 2 * s,
-                                                                    2 * br + 4 * s, 2 * br + 4 * s))
-            _draw_tile(bounds, f'refview:{index}', refs, index, cx, cy, tile, tile, s, 9 * s, more=more)
-            if not more:
-                hud._draw_circle(bx, by, br, (0.86, 0.29, 0.32, 1.0) if remove else (0.05, 0.06, 0.07, 0.80), segs=20)
-                _lines([(bx - 2.6 * s, by + 2.6 * s), (bx + 2.6 * s, by - 2.6 * s)], WHITE, 1.4 * s)
-                _lines([(bx - 2.6 * s, by - 2.6 * s), (bx + 2.6 * s, by + 2.6 * s)], WHITE, 1.4 * s)
-            cx += tile + gap
+# Attached images: thumbnails that open large, each with a remove button.
+    tile, gap = 52 * s, 8 * s
+    cx, cy = x + 12 * s, y + 6 * s
+    fit = max(1, int((width - 24 * s + gap) // (tile + gap)))
+    shown = refs if len(refs) <= fit else refs[:fit]
+    for index, _path in enumerate(shown):
+        more = len(refs) - fit if (len(refs) > fit and index == fit - 1) else 0
+        bx, by, br = cx + tile - 10 * s, cy + tile - 10 * s, 7.5 * s
+        # Registered before the tile so the remove button wins the click.
+        remove = (not more) and _click(bounds, f'ref:{index}', (bx - br - 2 * s, by - br - 2 * s,
+                                                                2 * br + 4 * s, 2 * br + 4 * s))
+        _draw_tile(bounds, f'refview:{index}', refs, index, cx, cy, tile, tile, s, 9 * s, more=more)
+        if not more:
+            hud._draw_circle(bx, by, br, (0.86, 0.29, 0.32, 1.0) if remove else (0.05, 0.06, 0.07, 0.80), segs=20)
+            _lines([(bx - 2.6 * s, by + 2.6 * s), (bx + 2.6 * s, by - 2.6 * s)], WHITE, 1.4 * s)
+            _lines([(bx - 2.6 * s, by - 2.6 * s), (bx + 2.6 * s, by + 2.6 * s)], WHITE, 1.4 * s)
+        cx += tile + gap
 
-    # The prompt text (the viewport HUD's editor: selection, clipboard, undo).
-    bounds['prompt'] = (x, y + tool_h, width, text_h)
-    hud._draw_prompt_editor(scene, bounds, x + 2 * s, y + tool_h, width - 4 * s, text_h, s, region,
-                            placeholder=f'Ask {agent} to create or change something…', hint='')
-
-    # Toolbar: attach, agent, model, workflow … send.
-    ty = y + 8 * s
-    hover = _click(bounds, 'attach', (x + 8 * s, ty - 1 * s, 28 * s, 28 * s))
-    _box(x + 8 * s, ty - 1 * s, 28 * s, 28 * s, 14 * s, SURFACE_HI if hover else _alpha(SURFACE, 0.0), BORDER, max(1.0, s))
-    px, py = x + 22 * s, ty + 13 * s
-    plus = TEXT if hover else MUTED
-    _lines([(px - 5 * s, py), (px + 5 * s, py)], plus, 1.6 * s)
-    _lines([(px, py - 5 * s), (px, py + 5 * s)], plus, 1.6 * s)
-
-    send = 30 * s
-    sx = x + width - send - 8 * s
-    has_text = bool(editor.text.strip())
-    hover = _click(bounds, 'send', (sx, ty - 2 * s, send, send))
-    scx, scy = sx + send / 2, ty - 2 * s + send / 2
-    if running:
-        hud._draw_circle(scx, scy, send / 2, (0.93, 0.33, 0.35, 1.0) if hover else (0.82, 0.27, 0.30, 1.0), segs=28)
-        _box(scx - 5 * s, scy - 5 * s, 10 * s, 10 * s, 2 * s, WHITE)
-    else:
-        fill = ((0.36, 0.78, 1.0, 1.0) if hover else ACCENT) if has_text else SURFACE_HI
-        hud._draw_circle(scx, scy, send / 2, fill, segs=28)
-        arrow = (0.03, 0.08, 0.14, 1.0) if has_text else FAINT
-        _lines([(scx, scy - 6 * s), (scx, scy + 6 * s)], arrow, 2.0 * s)
-        _lines([(scx - 5 * s, scy + 1 * s), (scx, scy + 6.5 * s), (scx + 5 * s, scy + 1 * s)], arrow, 2.0 * s)
-
-    cx = x + 44 * s
-    limit = sx - 8 * s
-    model_path, model_label = _model_chip(scene, backend)
-    chips = [('agent', agent)]
-    if model_path:
-        chips.append(('model', model_label))
-    chips.append(('workflow', _enum_name(scene, 'blendrelay_task_mode', scene.blendrelay_task_mode)))
-    STATE['payload']['agent'] = 'scene.blendrelay_agent_backend'
-    STATE['payload']['model'] = model_path
-    STATE['payload']['workflow'] = 'scene.blendrelay_task_mode'
-    for key, label in chips:
-        used = _chip(bounds, key, cx, ty, label, s, limit - cx)
-        if not used:
-            break
-        cx += used + 6 * s
-
-    if hint_h:
-        hint = next((option for option in (
-            'Enter to send · Shift+Enter for a new line · Drop or paste images to attach',
-            'Enter to send · Drop or paste images', 'Enter to send')
-            if _measure(option, 10.5 * s) <= width), 'Enter to send')
-        _text(hint, x + (width - _measure(hint, 10.5 * s)) / 2, 12 * s, 10.5 * s, FAINT)
     return y + height
 
 
@@ -1445,7 +1402,7 @@ def _draw_lightbox(bounds, box, rw, rh, s, full_width):
     state = chat_images.draw(path, x, y, w, h, 8 * s)
     if state != 'ready':
         _box(x, y, w, h, 8 * s, SURFACE, BORDER, max(1.0, s))
-        hud._draw_text_centered('This image is no longer available' if state == 'failed' else 'Loading…',
+        hud._draw_text_centered(tr('This image is no longer available') if state == 'failed' else tr('Loading…'),
                                 x, y, w, h, size=12 * s, color=MUTED)
     bounds['lightbox_image'] = (x, y, w, h)
 
@@ -1493,12 +1450,12 @@ def draw_editor():
     if rw < MIN_WIDTH * s or rh < 220 * s:
         STATE['bounds'][key] = bounds
         crowded = rw < region.width and region.width >= MIN_WIDTH * s and rh >= 220 * s
-        label = 'Hide sidebar'
+        label = tr('Hide sidebar')
         width = _measure(label, 11.5 * s) + 24 * s
         button = crowded and rw >= width + 24 * s
-        message = ('Make this area larger to chat with BlendRelay.' if not crowded
-                   else 'The settings sidebar leaves no room for the chat.' if button
-                   else 'Click to hide the sidebar.')
+        message = (tr('Make this area larger to chat with BlendRelay.') if not crowded
+                   else tr('The settings sidebar leaves no room for the chat.') if button
+                   else tr('Click to hide the sidebar.'))
         lines = _wrap(message, max(40, rw - 24 * s), 11 * s)
         for index, line in enumerate(lines):
             _text(line, 12 * s, rh - 30 * s - index * 16 * s, 11 * s, MUTED)
@@ -1521,7 +1478,7 @@ def draw_editor():
     x = (rw - width) / 2
 
     # The conversation is drawn first; the header and composer bands then cover any overflow.
-    composer_top = _draw_composer(bounds, scene, region, x, width, rh, s, running, backend, agent,
+    composer_top = _draw_chat_attachments(bounds, scene, x, width, s,
                                   measure_only=True)
     conv_bottom, conv_top = composer_top + 10 * s, rh - header_h
     bounds['conv'] = (0, conv_bottom, rw, conv_top - conv_bottom)
@@ -1533,11 +1490,11 @@ def draw_editor():
     _box(0, 0, region.width, conv_bottom, 0, BG)
 
     _draw_header(bounds, rw, rh, header_h, s, running, online)
-    _draw_composer(bounds, scene, region, x, width, rh, s, running, backend, agent)
+    _draw_chat_attachments(bounds, scene, x, width, s)
 
     above = composer_top + 10 * s
     if STATE['scroll'] > 30 * s:
-        label = 'Jump to latest'
+        label = tr('Jump to latest')
         pill_w = _measure(label, 11 * s) + 26 * s
         px = x + (width - pill_w) / 2
         hover = _click(bounds, 'jump', (px, above, pill_w, 26 * s))
@@ -1553,6 +1510,7 @@ def draw_editor():
     box = STATE['lightbox']
     if box and box.get('region') == key:
         _draw_lightbox(bounds, box, rw, rh, s, region.width)
+    draw_dock_preview(context)
     STATE['bounds'][key] = bounds
 
 
@@ -1563,45 +1521,200 @@ def _flash(message):
     hud.HUD_STATE['flash_time'] = time.monotonic()
 
 
-def _focus(region):
-    hud.HUD_STATE['typing'] = True
-    hud.HUD_STATE['text_region'] = region.as_pointer()
-    hud.HUD_STATE['cursor_time'] = time.monotonic()
+def _send(context):
+    if _running() or not hud._submit_agent_prompt(context):
+        return {'CANCELLED'}
+    from . import bridge_ui
+    context.scene.blendrelay_codex_prompt = ''
+    bridge_ui.detach_sent_references(context.scene)
+    STATE['scroll'] = 0.0
+    return {'FINISHED'}
 
 
-def focus_prompt(context):
-    """Put the caret in the prompt of the chat under `context` (after images were dropped on it)."""
-    area = getattr(context, 'area', None)
-    if area is None or not is_ai_area(area):
+def _ensure_bottom_header(window, area):
+    """Move the node header only in an area displaying the BlendRelay chat."""
+    space = area.spaces.active
+    if not space.show_region_header:
+        with bpy.context.temp_override(window=window, screen=window.screen, area=area):
+            space.show_region_header = True
+    header = next((region for region in area.regions if region.type == 'HEADER'), None)
+    if header and header.height > 1 and header.y > area.y + area.height / 2:
+        with bpy.context.temp_override(window=window, screen=window.screen, area=area, region=header):
+            bpy.ops.screen.region_flip()
+
+
+_original_node_header = None
+
+
+def _send_bounds(region):
+    scale = _ui_scale()
+    height = min(20 * scale, region.height - 4 * scale)
+    width = 54 * scale
+    return (region.width - width - 8 * scale, (region.height - height) / 2, width, height)
+
+
+class BLENDRELAY_MT_composer_options(bpy.types.Menu):
+    bl_idname = 'BLENDRELAY_MT_composer_options'
+    bl_label = 'Chat Options'
+
+    def draw(self, context):
+        scene = context.scene
+        layout = self.layout
+        layout.prop(scene, 'blendrelay_agent_backend', text=tr('AI Agent'))
+        model_path, _ = _model_chip(scene, scene.blendrelay_agent_backend)
+        if model_path:
+            layout.prop(scene, model_path.removeprefix('scene.'), text=tr('Model'))
+        layout.prop(scene, 'blendrelay_task_mode', text=tr('Workflow'))
+        layout.separator()
+        layout.operator('blendrelay.paste_reference_image', text=tr('Paste Image'), icon='PASTEDOWN')
+
+
+def _draw_chat_header(self, context):
+    if not is_ai_space(context.space_data):
+        _original_node_header(self, context)
+        return
+
+    row = self.layout.row(align=True)
+    left, _, _, _ = _send_bounds(context.region)
+    row.ui_units_x = max(4, (left - 12 * _ui_scale()) / (20 * _ui_scale()))
+    row.operator('blendrelay.browse_reference_image', text='', icon='ADD')
+    row.menu(BLENDRELAY_MT_composer_options.bl_idname, text='', icon='PREFERENCES')
+    row.prop(context.scene, 'blendrelay_codex_prompt', text='', placeholder=tr('Type your message…'))
+
+
+def _draw_header_send():
+    context = bpy.context
+    if not is_ai_space(context.space_data):
+        return
+    rect = _send_bounds(context.region)
+    running = _running()
+    color = BAD if running else ACCENT
+    _box(*rect, 5 * _ui_scale(), _alpha(color, .85), color)
+    hud._draw_text_centered(tr('Stop' if running else 'Send'), *rect,
+                            size=11 * _ui_scale(), color=WHITE if running else BG)
+
+
+def _redraw_dock(window):
+    for area in window.screen.areas:
+        area.tag_redraw()
+
+
+def handle_dock_drag(context, event):
+    drag = STATE['dock_drag']
+    if not drag or context.window != drag['window']:
         return False
-    region = next((item for item in area.regions if item.type == 'WINDOW'), None)
-    if region is None:
+    from . import ai_workspace
+    window = context.window
+    if event.type == 'ESC' and event.value == 'PRESS':
+        STATE['dock_drag'] = None
+        _redraw_dock(window)
+        return True
+    if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
+        if abs(event.mouse_x - drag['start'][0]) + abs(event.mouse_y - drag['start'][1]) >= 10:
+            drag['moved'] = True
+        drag['side'] = ai_workspace.edge_at(window, event.mouse_x, event.mouse_y) if drag['moved'] else None
+        _redraw_dock(window)
+        return True
+    if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
+        STATE['dock_drag'] = None
+        side = ai_workspace.edge_at(window, event.mouse_x, event.mouse_y) if drag['moved'] else None
+        if side:
+            ai_workspace.queue_dock(window, side)
+        _redraw_dock(window)
+        return True
+    return False
+
+
+def draw_dock_preview(context):
+    drag = STATE['dock_drag']
+    if not drag or not drag['side'] or drag['window'] != context.window:
+        return
+    from . import ai_workspace
+    areas = ai_workspace.dock_areas(context.window)
+    region = context.region
+    if not areas or not region or region.type != 'WINDOW':
+        return
+    side = drag['side']
+    width, height = region.width, region.height
+    thickness = 5 * _ui_scale()
+    area = context.area
+    if side == 'LEFT' and area.x == min(a.x for a in areas):
+        rect = (0, 0, thickness, height)
+    elif side == 'RIGHT' and area.x + area.width == max(a.x + a.width for a in areas):
+        rect = (width - thickness, 0, thickness, height)
+    elif side == 'BOTTOM' and area.y == min(a.y for a in areas):
+        rect = (0, 0, width, thickness)
+    elif side == 'TOP' and area.y + area.height == max(a.y + a.height for a in areas):
+        rect = (0, height - thickness, width, thickness)
+    else:
+        return
+    _box(*rect, 0, ACCENT)
+
+
+def handle_header_event(context, event):
+    # The text widget can consume the press to commit the draft. On release,
+    # verify that the original press also landed on the visible send button.
+    if event.type != 'LEFTMOUSE' or event.value != 'RELEASE':
         return False
-    _focus(region)
-    return True
+    for area in ai_areas(context.screen):
+        header = next((r for r in area.regions if r.type == 'HEADER'), None)
+        if not header or header.height < 2:
+            continue
+        x, y, width, height = _send_bounds(header)
+        left, bottom = header.x + x, header.y + y
+        if all(left <= px <= left + width and bottom <= py <= bottom + height for px, py in (
+            (event.mouse_x, event.mouse_y), (event.mouse_prev_press_x, event.mouse_prev_press_y),
+        )):
+            _send_after_native_edit(context.window, context.scene, _running())
+            return True
+    return False
 
 
-def _send(context, region):
-    if _running():
-        _flash('Still working. Stop the task, or wait for it to finish.')
-    elif hud._submit_agent_prompt(context):
-        from . import bridge_ui
-        # The message and its images are now in the conversation; the composer starts empty.
-        context.scene.blendrelay_codex_prompt = ''
-        bridge_ui.detach_sent_references(context.scene)
-        STATE['scroll'] = 0.0
-    _focus(region)
+def _register_chat_header():
+    global _original_node_header
+    header = bpy.types.NODE_HT_header
+    callbacks = header._dyn_ui_initialize()
+    _original_node_header = callbacks[0]
+    callbacks[0] = _draw_chat_header
+    STATE['header_handler'] = bpy.types.SpaceNodeEditor.draw_handler_add(
+        _draw_header_send, (), 'HEADER', 'POST_PIXEL')
+
+
+def _unregister_chat_header():
+    global _original_node_header
+    handler = STATE.pop('header_handler', None)
+    if handler is not None:
+        bpy.types.SpaceNodeEditor.draw_handler_remove(handler, 'HEADER')
+    if _original_node_header:
+        callbacks = bpy.types.NODE_HT_header._dyn_ui_initialize()
+        if _draw_chat_header in callbacks:
+            callbacks[callbacks.index(_draw_chat_header)] = _original_node_header
+        _original_node_header = None
+
+
+def _send_after_native_edit(window, scene, stop):
+    """Run after Blender has committed the native field's active text edit."""
+    def finish():
+        try:
+            if window.scene != scene:
+                return None
+            with bpy.context.temp_override(window=window):
+                if stop:
+                    if _running():
+                        bpy.ops.blendrelay.cancel_agent()
+                elif not _running() and scene.blendrelay_codex_prompt.strip():
+                    _send(bpy.context)
+        except ReferenceError:
+            pass  # The window or scene closed between the click and dispatch.
+        return None
+
+    bpy.app.timers.register(finish, first_interval=0)
 
 
 def _activate(context, area, region, key):
     name, _, argument = key.partition(':')
     payload = STATE['payload'].get(key)
-    if name == 'send':
-        if _running():
-            bpy.ops.blendrelay.cancel_agent()
-        else:
-            _send(context, region)
-    elif name == 'attach':
+    if name == 'attach':
         with context.temp_override(area=area, region=region):
             bpy.ops.blendrelay.browse_reference_image('INVOKE_DEFAULT')
     elif name in ('agent', 'model', 'workflow'):
@@ -1610,11 +1723,10 @@ def _activate(context, area, region, key):
                 bpy.ops.wm.context_menu_enum('INVOKE_DEFAULT', data_path=payload)
     elif name == 'new':
         if _running():
-            _flash('Stop the current task before starting a new chat.')
+            _flash(tr('Stop the current task before starting a new chat.'))
         else:
             bpy.ops.blendrelay.new_conversation()
             new_chat()
-            _focus(region)
     elif name in ('history', 'more'):
         # Sizes are read from disk here, once, not every time the open menu redraws.
         STATE['history'] = history_with_sizes()
@@ -1635,15 +1747,14 @@ def _activate(context, area, region, key):
         STATE['scroll'] = 0.0
     elif name == 'sugg':
         context.scene.blendrelay_codex_prompt = payload or ''
-        _focus(region)
     elif name == 'tools':
         STATE['expanded'] ^= {key}
     elif name == 'copy':
         context.window_manager.clipboard = payload or ''
-        _flash('Copied')
+        _flash(tr('Copied'))
     elif name == 'undo':
         if _running():
-            _flash('Stop the task before undoing.')
+            _flash(tr('Stop the task before undoing.'))
         elif payload:
             with context.temp_override(area=area, region=region):
                 bpy.ops.blendrelay.undo_turn('INVOKE_DEFAULT', version_id=payload)
@@ -1673,13 +1784,13 @@ def _setup_action(context, area, region, action):
         bpy.ops.wm.url_open(url=setup_check.UV_GUIDE)
     elif action == 'register':
         if program and setup_check.register(agent, program):
-            _flash(f'Registering BlendRelay with {bridge_ui.agent_display_name(agent)}…')
+            _flash(tr('Registering BlendRelay with {name}…', name=bridge_ui.agent_display_name(agent)))
     elif action == 'copy':
         context.window_manager.clipboard = setup_check.command_text(agent, program)
-        _flash('Copied. Paste it in a terminal.')
+        _flash(tr('Copied. Paste it in a terminal.'))
     elif action == 'recheck':
         setup_check.invalidate()
-        _flash('Checking…')
+        _flash(tr('Checking…'))
 
 
 def _lightbox_event(context, event, area, bounds, inside):
@@ -1736,32 +1847,15 @@ def handle_event(context, event, area, region, rx, ry):
         area.tag_redraw()
         return {'RUNNING_MODAL'}
 
-    focused = hud.HUD_STATE['typing'] and hud.HUD_STATE.get('text_region') == region.as_pointer()
-    hud._prompt_pointer(context, inside(bounds.get('prompt')) and not inside(bounds.get('prompt_scrollbar')))
-
-    # Just start typing: a character typed over the chat goes to the prompt, as in any chat.
-    # (Shortcuts with Ctrl, Alt or Cmd still reach Blender.)
-    typed = getattr(event, 'unicode', '') or ''
-    if (not focused and event.value == 'PRESS' and len(typed) == 1 and typed.isprintable()
-            and not (event.ctrl or event.alt or getattr(event, 'oskey', False))):
-        _focus(region)
-        focused = True
-
-    # Ctrl+V over the chat pastes into the message, text or image, without a click first.
-    if (not focused and event.value == 'PRESS' and event.type == 'V' and not event.alt
-            and (event.ctrl or getattr(event, 'oskey', False))):
-        _focus(region)
-        focused = True
-
-    # Enter sends, like every chat; Shift+Enter is a new line.
-    if focused and event.value == 'PRESS' and event.type in ('RET', 'NUMPAD_ENTER') and not event.shift:
-        _send(context, region)
-        area.tag_redraw()
+    hud._prompt_pointer(context, False)
+    # The native input field handles text and IME; over the chat canvas the
+    # paste shortcut can still attach a clipboard image.
+    if (event.value == 'PRESS' and event.type == 'V' and not event.alt
+            and (event.ctrl or getattr(event, 'oskey', False))
+            and not context.window_manager.clipboard):
+        from . import bridge_ui
+        bridge_ui.request_clipboard_image(context)
         return {'RUNNING_MODAL'}
-    result = hud._handle_prompt_event(context, event, bounds, rx, ry, region.as_pointer())
-    if result is not None:
-        area.tag_redraw()
-        return result
 
     over_conversation = inside(bounds.get('conv'))
     hit = next((key for key, rect in bounds.get('click', {}).items()
@@ -1796,9 +1890,15 @@ def handle_event(context, event, area, region, rx, ry):
         return {'RUNNING_MODAL'}
 
     if event.type == 'LEFTMOUSE' and event.value in ('PRESS', 'DOUBLE_CLICK'):
+        if hit == 'dock_grip':
+            if _running():
+                _flash(tr('Stop the task before moving the chat.'))
+            else:
+                STATE['dock_drag'] = dict(window=context.window, start=(event.mouse_x, event.mouse_y),
+                                          moved=False, side=None)
+            area.tag_redraw()
+            return {'RUNNING_MODAL'}
         STATE['pressed'] = hit
-        if not hit and inside(bounds.get('composer')):
-            _focus(region)
         area.tag_redraw()
         return {'RUNNING_MODAL'}
     if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
@@ -1850,6 +1950,18 @@ class BLENDRELAY_OT_open_chat(bpy.types.Operator):
         return {'FINISHED'} if open_chat(self.chat_id) else {'CANCELLED'}
 
 
+def _history_date(timestamp):
+    value = chat_store.when(timestamp)
+    if not simplified_chinese() or ':' in value:
+        return value
+    if value == 'Yesterday':
+        return tr(value)
+    date = time.localtime(timestamp)
+    if date.tm_year == time.localtime().tm_year:
+        return tr('{month}/{day}', month=date.tm_mon, day=date.tm_mday)
+    return tr('{year}/{month}/{day}', year=date.tm_year, month=date.tm_mon, day=date.tm_mday)
+
+
 class BLENDRELAY_MT_chat_history(bpy.types.Menu):
     bl_idname = 'BLENDRELAY_MT_chat_history'
     bl_label = 'Chats in This Scene'
@@ -1860,19 +1972,21 @@ class BLENDRELAY_MT_chat_history(bpy.types.Menu):
         listed = STATE.get('history') or history_with_sizes()
         chats = listed['chats']
         if not chats:
-            layout.label(text='No saved chats yet. They appear here after your first message.')
+            layout.label(text=tr('No saved chats yet. They appear here after your first message.'))
             return
         for entry in chats[:self.SHOWN]:
             turns = entry['turns']
-            text = (f"{entry['title']}    ·    {chat_store.when(entry['updated'])}, "
-                    f"{turns} message{'s' if turns != 1 else ''}, {chat_store.size_text(entry['bytes'])}")
+            text = (f"{entry['title']}    ·    {_history_date(entry['updated'])}, "
+                    + tr('{count} message{plural}, {size}', count=turns, plural='s' if turns != 1 else '',
+                         size=chat_store.size_text(entry['bytes'])))
             layout.operator(BLENDRELAY_OT_open_chat.bl_idname, text=text,
                             icon='RADIOBUT_ON' if entry['current'] else 'RADIOBUT_OFF').chat_id = entry['id']
         layout.separator()
         if len(chats) > self.SHOWN:
-            layout.label(text=f'{len(chats) - self.SHOWN} older chats are not listed')
-        layout.label(text=f"{len(chats)} chat{'s' if len(chats) != 1 else ''} with their checkpoints and images: "
-                          f"{chat_store.size_text(listed['total'])} on disk", icon='DISK_DRIVE')
+            layout.label(text=tr('{count} older chats are not listed', count=len(chats) - self.SHOWN))
+        layout.label(text=tr('{count} chat{plural} with their checkpoints and images: {size} on disk',
+                             count=len(chats), plural='s' if len(chats) != 1 else '',
+                             size=chat_store.size_text(listed['total'])), icon='DISK_DRIVE')
 
 
 _classes = []
@@ -1916,30 +2030,32 @@ class BLENDRELAY_MT_header_more(bpy.types.Menu):
         layout = self.layout
         for key in STATE.get('header_hidden') or ():
             if key == 'history':
-                layout.menu(BLENDRELAY_MT_chat_history.bl_idname, text='History', icon='TIME')
+                layout.menu(BLENDRELAY_MT_chat_history.bl_idname, text=tr('History'), icon='TIME')
             elif key == 'settings':
                 space = context.space_data
                 if space is not None and hasattr(space, 'show_region_ui'):
-                    layout.prop(space, 'show_region_ui', text='Settings', icon='PREFERENCES')
+                    layout.prop(space, 'show_region_ui', text=tr('Settings'), icon='PREFERENCES')
             elif key == 'console':
-                layout.operator('wm.console_toggle', text='Console', icon='CONSOLE')
+                layout.operator('wm.console_toggle', text=tr('Console'), icon='CONSOLE')
 
 
 def register():
     bpy.utils.register_class(BlendRelayAITree)
     panels = _panel_classes()
-    for cls in (*panels, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more):
+    for cls in (*panels, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more, BLENDRELAY_MT_composer_options):
         bpy.utils.register_class(cls)
-    _classes[:] = [BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
+    _classes[:] = [BLENDRELAY_MT_composer_options, BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
                    *reversed(panels), BlendRelayAITree]
     if STATE['handler'] is None:
         STATE['handler'] = bpy.types.SpaceNodeEditor.draw_handler_add(draw_editor, (), 'WINDOW', 'POST_PIXEL')
     if not bpy.app.timers.is_registered(_tick):
         bpy.app.timers.register(_tick, first_interval=.25, persistent=True)
     _claim_image_drops()
+    _register_chat_header()
 
 
 def unregister():
+    _unregister_chat_header()
     _save_chat()
     _chat.update(key=None)  # Read the scene's chat again when the add-on comes back.
     _release_image_drops()
@@ -1953,6 +2069,7 @@ def unregister():
     STATE['areas'].clear()
     STATE['sidebars'].clear()
     STATE['lightbox'] = None
+    STATE['dock_drag'] = None
     chat_images.clear()
     for cls in _classes:
         try:

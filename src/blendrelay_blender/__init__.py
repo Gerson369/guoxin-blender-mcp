@@ -13,9 +13,17 @@ bl_info = {
 }
 
 def register():
-    from . import bridge_ui as ui
-    ui.register()
+    from . import bridge_ui as ui, localization
+    localization.register()
+    try:
+        ui.register()
+    except Exception:
+        localization.unregister()
+        raise
 
 def unregister():
-    from . import bridge_ui as ui
-    ui.unregister()
+    from . import bridge_ui as ui, localization
+    try:
+        ui.unregister()
+    finally:
+        localization.unregister()

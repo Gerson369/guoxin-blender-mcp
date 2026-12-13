@@ -1,5 +1,6 @@
 """Interactive spatial prompt target; the wire box is a non-rendering guide."""
 import bpy
+from .localization import tr
 from mathutils import Vector
 from bpy_extras import view3d_utils
 
@@ -63,7 +64,7 @@ class BR_OT_DrawRegion(bpy.types.Operator):
 
     def invoke(self, context, event):
         if context.area.type != 'VIEW_3D' or context.mode != 'OBJECT':
-            self.report({'WARNING'}, 'Use Object Mode in the 3D Viewport')
+            self.report({'WARNING'}, tr('Use Object Mode in the 3D Viewport'))
             return {'CANCELLED'}
         self.area = context.area
         self.region = next(r for r in self.area.regions if r.type == 'WINDOW')
@@ -102,10 +103,10 @@ class BR_OT_DrawRegion(bpy.types.Operator):
                 return {'RUNNING_MODAL'}
             self.start = self.point(event)
             if self.start is None:
-                self.report({'WARNING'}, 'Orbit the viewport to see the horizontal drawing plane')
+                self.report({'WARNING'}, tr('Orbit the viewport to see the horizontal drawing plane'))
                 return {'RUNNING_MODAL'}
             if box(context.scene):
-                self.report({'WARNING'}, 'Adjust or remove the existing target box first')
+                self.report({'WARNING'}, tr('Adjust or remove the existing target box first'))
                 self.area.header_text_set(None)
                 return {'CANCELLED'}
             bpy.ops.mesh.primitive_cube_add(size=2, location=self.start)
@@ -186,7 +187,7 @@ class BR_OT_AdjustRegionFaces(bpy.types.Operator):
     def execute(self, context):
         guide = box(context.scene)
         if guide is None or context.mode != 'OBJECT':
-            self.report({'WARNING'}, 'Select Object Mode and create a target box first')
+            self.report({'WARNING'}, tr('Select Object Mode and create a target box first'))
             return {'CANCELLED'}
         for obj in context.selected_objects:
             obj.select_set(False)
@@ -279,18 +280,18 @@ def draw(layout, context):
     card = layout.box()
     guide = box(context.scene)
     header = card.row(align=True)
-    header.label(text='3D Prompt Region', icon='CUBE')
+    header.label(text=tr('3D Prompt Region'), icon='CUBE')
     if guide is None:
-        header.operator('blendrelay.draw_target_region', text='Draw Box', icon='ADD')
-        card.label(text='Drag footprint · wheel changes height', icon='INFO')
+        header.operator('blendrelay.draw_target_region', text=tr('Draw Box'), icon='ADD')
+        card.label(text=tr('Drag footprint · wheel changes height'), icon='INFO')
     else:
-        header.operator('blendrelay.adjust_region_faces', text='Adjust', icon='ORIENTATION_LOCAL')
+        header.operator('blendrelay.adjust_region_faces', text=tr('Adjust'), icon='ORIENTATION_LOCAL')
         header.operator('blendrelay.remove_target_region', text='', icon='TRASH')
     prompt_prop = 'blendrelay_codex_prompt'
-    card.prop(context.scene, prompt_prop, text='Prompt')
+    card.prop(context.scene, prompt_prop, text=tr('Prompt'))
     row = card.row()
     row.enabled = guide is not None
-    row.operator('blendrelay.send_region_prompt', text='Apply to Region', icon='PLAY')
+    row.operator('blendrelay.send_region_prompt', text=tr('Apply to Region'), icon='PLAY')
 
 
 CLASSES = (BR_OT_DrawRegion, BR_OT_SelectRegion, BR_OT_AdjustRegionFaces,

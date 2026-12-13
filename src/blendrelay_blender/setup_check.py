@@ -78,8 +78,16 @@ def is_registered(agent):
     return True
 
 
-def server_available():
-    """True when the command that starts BlendRelay's MCP server can be run."""
+def server_available(agent=None):
+    """True when the selected agent can start BlendRelay's server."""
+    if agent == 'CODEX' and tomllib:
+        try:
+            settings = tomllib.loads(codex_config_path().read_text(encoding='utf-8'))
+            server = settings.get('mcp_servers', {}).get('blendrelay', {})
+            if server.get('enabled', True) and find_executable(server.get('command')):
+                return True
+        except (OSError, ValueError, AttributeError):
+            pass
     if shutil.which('blendrelay-mcp') or shutil.which('uvx'):
         return True
     try:
@@ -115,7 +123,7 @@ def build_rows(agent, name, configured, job=None, executable=None, server=None, 
     `executable`, `server` and `registered` override what is found on this computer.
     """
     executable = find_executable(configured) if executable is None else executable
-    server = server_available() if server is None else server
+    server = server_available(agent) if server is None else server
     rows = [dict(
         key='cli', state='ok' if executable else 'fail',
         label=f'{name} is installed' if executable else f'{name} was not found',

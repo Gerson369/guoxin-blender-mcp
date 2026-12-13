@@ -14,6 +14,7 @@ the tab is opened.
 import bpy
 from bpy.app.handlers import persistent
 from .ai_editor import TREE_ID
+from .localization import tr
 
 WORKSPACE_NAME = 'BlendRelay'
 MARK = 'blendrelay_workspace'
@@ -36,6 +37,141 @@ def is_active(context):
         return bool(workspace and workspace.get(MARK))
     except (AttributeError, ReferenceError, TypeError):
         return False
+
+
+DOCK_LABELS = {'LEFT': 'Dock left', 'RIGHT': 'Dock right', 'TOP': 'Dock top', 'BOTTOM': 'Dock bottom'}
+_dock_job = None
+
+
+def dock_areas(window):
+    """Only rearrange the intact two-area BlendRelay layout."""
+    from . import ai_editor
+    if not window or not window.workspace.get(MARK) or len(window.screen.areas) != 2:
+        return None
+    areas = list(window.screen.areas)
+    chat = next((area for area in areas if ai_editor.is_ai_area(area)), None)
+    viewport = next((area for area in areas if area.type == 'VIEW_3D'), None)
+    return (viewport, chat) if viewport and chat else None
+
+
+def dock_side(viewport, chat):
+    if abs(chat.x - viewport.x) > 2:
+        return 'RIGHT' if chat.x > viewport.x else 'LEFT'
+    return 'TOP' if chat.y > viewport.y else 'BOTTOM'
+
+
+def edge_at(window, x, y):
+    areas = dock_areas(window)
+    if not areas:
+        return None
+    left = min(area.x for area in areas)
+    right = max(area.x + area.width for area in areas)
+    bottom = min(area.y for area in areas)
+    top = max(area.y + area.height for area in areas)
+    distances = {'LEFT': x - left, 'RIGHT': right - x, 'BOTTOM': y - bottom, 'TOP': top - y}
+    side = min(distances, key=distances.get)
+    edge_width = min(130, max(45, min(right - left, top - bottom) * .12))
+    return side if -20 <= distances[side] <= edge_width else None
+
+
+def queue_dock(window, side):
+    global _dock_job
+    areas = dock_areas(window)
+    if not areas or side not in DOCK_LABELS or _dock_job is not None:
+        return False
+    viewport, chat = areas
+    if dock_side(viewport, chat) == side:
+        return True
+    _dock_job = (window, window.screen, side, viewport.spaces.active.show_region_ui)
+    bpy.app.timers.register(_start_dock, first_interval=0)
+    return True
+
+
+def _start_dock():
+    global _dock_job
+    from . import ai_editor
+    if _dock_job is None:
+        return None
+    window, screen, side, _ = _dock_job
+    try:
+        areas = dock_areas(window)
+        if window.screen != screen or not areas or ai_editor._running():
+            _dock_job = None
+            return None
+        viewport, chat = areas
+        horizontal = side in {'TOP', 'BOTTOM'}
+        span = (max(area.y + area.height for area in areas) - min(area.y for area in areas) if horizontal
+                else max(area.x + area.width for area in areas) - min(area.x for area in areas))
+        if span < (310 if horizontal else 480):
+            ai_editor._flash(tr('The workspace is too small to dock here.'))
+            _dock_job = None
+            return None
+        with bpy.context.temp_override(window=window, screen=screen, area=chat):
+            if 'FINISHED' not in bpy.ops.screen.area_close():
+                _dock_job = None
+                return None
+        bpy.app.timers.register(_split_dock, first_interval=.05)
+    except (ReferenceError, RuntimeError, ValueError) as error:
+        _dock_job = None
+        print('[BlendRelay] Could not move chat:', error, flush=True)
+    return None
+
+
+def _split_dock():
+    global _dock_job
+    if _dock_job is None:
+        return None
+    window, screen, side, _ = _dock_job
+    try:
+        if window.screen != screen:
+            return .15  # Finish after the user comes back to this workspace.
+        if len(screen.areas) != 1:
+            _dock_job = None
+            return None
+        viewport = screen.areas[0]
+        horizontal = side in {'TOP', 'BOTTOM'}
+        span = viewport.height if horizontal else viewport.width
+        share = max(.32 if horizontal else .30, min(.46, (140 if horizontal else 255) / max(1, span)))
+        low_edge = side in {'BOTTOM', 'LEFT'}
+        direction = 'HORIZONTAL' if horizontal else 'VERTICAL'
+        with bpy.context.temp_override(window=window, screen=screen, area=viewport):
+            status = bpy.ops.screen.area_split(direction=direction, factor=share if low_edge else 1 - share)
+        if 'FINISHED' in status:
+            bpy.app.timers.register(_finish_dock, first_interval=.05)
+        else:
+            _dock_job = None
+    except (ReferenceError, RuntimeError, ValueError) as error:
+        _dock_job = None
+        print('[BlendRelay] Could not split the workspace:', error, flush=True)
+    return None
+
+
+def _finish_dock():
+    global _dock_job
+    from . import ai_editor
+    if _dock_job is None:
+        return None
+    window, screen, side, viewport_sidebar = _dock_job
+    try:
+        if window.screen != screen:
+            return .15
+        _dock_job = None
+        if len(screen.areas) != 2:
+            return None
+        horizontal = side in {'TOP', 'BOTTOM'}
+        low, high = sorted(screen.areas, key=lambda area: area.y if horizontal else area.x)
+        chat, viewport = (low, high) if side in {'BOTTOM', 'LEFT'} else (high, low)
+        with bpy.context.temp_override(window=window, screen=screen, area=chat):
+            chat.ui_type = TREE_ID
+            chat.spaces.active.node_tree = ai_editor._tree()
+        ai_editor.set_sidebar(window, chat, False)
+        ai_editor.set_sidebar(window, viewport, viewport_sidebar)
+        for area in screen.areas:
+            area.tag_redraw()
+    except (ReferenceError, RuntimeError, ValueError) as error:
+        _dock_job = None
+        print('[BlendRelay] Could not place the chat:', error, flush=True)
+    return None
 
 
 def _close_other_areas(window, screen, keep):
@@ -232,7 +368,9 @@ def register():
 
 
 def unregister():
-    for timer in (_finish_layout, _add_tab):
+    global _dock_job
+    _dock_job = None
+    for timer in (_finish_layout, _add_tab, _start_dock, _split_dock, _finish_dock):
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
     if _after_load in bpy.app.handlers.load_post:

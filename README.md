@@ -12,6 +12,12 @@ BlendRelay MCP brings AI 3D modeling and text-to-Blender workflows into Blender 
 
 > ⭐ **Enjoying BlendRelay MCP?** If this project helps your workflow, please consider [giving it a star on GitHub](https://github.com/shefq/blendrelay-mcp) — it helps more 3D creators and developers discover the tool!
 
+## Chat layout in this fork
+
+- In the BlendRelay workspace, drag the six-dot handle beside the chat title toward any edge. Release when the edge lights up to dock the chat there.
+- The bottom bar uses Blender’s native text input. Attach references with **+**, choose the agent or model in the options menu, and click **Send** when the draft is ready.
+- The interface follows Blender’s language preference, including Simplified Chinese.
+
 ## What you can do
 
 - Generate complete scenes, environments, props, buildings, products, and abstract artwork.

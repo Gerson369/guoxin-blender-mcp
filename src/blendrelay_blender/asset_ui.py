@@ -7,6 +7,7 @@ from pathlib import Path
 import textwrap
 import time
 import bpy
+from .localization import tr, tr_template
 from bpy.props import BoolProperty, IntProperty, StringProperty, EnumProperty, CollectionProperty
 from .asset_rules import AssetPolicy
 from .client import Connection
@@ -165,19 +166,19 @@ class BR_PT_AssetLibrary(bpy.types.Panel):
     def draw(self,context):
         scene=context.scene;layout=self.layout
         box=layout.box()
-        header=box.row(align=True);header.label(text='Sources',icon='ASSET_MANAGER')
+        header=box.row(align=True);header.label(text=tr('Sources'),icon='ASSET_MANAGER')
         header.prop(scene,'blendrelay_asset_poly_haven',text='Poly Haven',toggle=True)
         header.prop(scene,'blendrelay_asset_poly_pizza',text='Poly Pizza',toggle=True)
         if scene.blendrelay_asset_poly_pizza:
             row=box.row(align=True)
             row.prop(scene,'blendrelay_asset_pizza_cc0',text='CC0',toggle=True)
             row.prop(scene,'blendrelay_asset_pizza_cc_by',text='CC-BY',toggle=True)
-        box.prop(scene,'blendrelay_asset_max_download_mb',text='Download limit')
-        layout.prop(scene,'blendrelay_asset_query',text='Search')
-        layout.prop(scene,'blendrelay_asset_provider',text='Provider')
+        box.prop(scene,'blendrelay_asset_max_download_mb',text=tr('Download limit'))
+        layout.prop(scene,'blendrelay_asset_query',text=tr('Search'))
+        layout.prop(scene,'blendrelay_asset_provider',text=tr('Provider'))
         row=layout.row(align=True);row.enabled=not STATE['job']
-        row.operator('blendrelay.asset_action',text='Search',icon='VIEWZOOM').action='SEARCH'
-        row.operator('blendrelay.asset_action',text='Refresh',icon='FILE_REFRESH').action='REFRESH'
+        row.operator('blendrelay.asset_action',text=tr('Search'),icon='VIEWZOOM').action='SEARCH'
+        row.operator('blendrelay.asset_action',text=tr('Refresh'),icon='FILE_REFRESH').action='REFRESH'
         layout.template_list('BR_UL_AssetResults','',scene,'blendrelay_asset_results',scene,'blendrelay_asset_index',rows=3)
         rows=scene.blendrelay_asset_results
         if rows and scene.blendrelay_asset_index<len(rows):
@@ -188,15 +189,15 @@ class BR_PT_AssetLibrary(bpy.types.Panel):
                 thumbnail.preview_ensure()
                 icon_id=thumbnail.preview.icon_id
                 if icon_id: detail.template_icon(icon_value=icon_id,scale=3.0)
-                else: detail.label(text='Thumbnail available',icon='IMAGE')
-            size=(f"{record['size_bytes']/1048576:.1f} MB" if record.get('size_bytes') is not None else 'size checked on download')
-            for text in (record['name'],record['provider'].replace('_',' ').title()+' · '+record['licence'],record.get('format','unknown')+' · '+size):
+                else: detail.label(text=tr('Thumbnail available'),icon='IMAGE')
+            size=(f"{record['size_bytes']/1048576:.1f} MB" if record.get('size_bytes') is not None else tr('size checked on download'))
+            for text in (record['name'],record['provider'].replace('_',' ').title()+' · '+record['licence'],(record.get('format') or tr('unknown'))+' · '+size):
                 detail.label(text=text)
         row=layout.row(align=True);row.enabled=not STATE['job']
-        row.operator('blendrelay.asset_action',text='Import',icon='IMPORT').action='IMPORT'
-        row.operator('blendrelay.asset_action',text='Open Cache',icon='FILE_FOLDER').action='OPEN'
+        row.operator('blendrelay.asset_action',text=tr('Import'),icon='IMPORT').action='IMPORT'
+        row.operator('blendrelay.asset_action',text=tr('Open Cache'),icon='FILE_FOLDER').action='OPEN'
         if STATE['status']:
-            layout.label(text=STATE['status'][:52],icon='INFO')
+            layout.label(text=tr_template(STATE['status'])[:52],icon='INFO')
 
 
 CLASSES=(BR_AssetResult,BR_UL_AssetResults,BR_OT_AssetAction,BR_PT_AssetLibrary)

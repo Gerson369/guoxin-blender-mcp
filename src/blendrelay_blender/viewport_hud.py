@@ -10,6 +10,7 @@ import math
 import time
 from pathlib import Path
 import bpy
+from .localization import simplified_chinese, tr
 import blf
 import gpu
 from gpu_extras.batch import batch_for_shader
@@ -26,6 +27,7 @@ HUD_STATE = {
     'text_region': None,
     'text_drag': None,
     'text_pointer': False,
+    'native_input': False,
     'region_bounds': {},
     'dragging': None,
     'drag_start_mouse': (0, 0),
@@ -259,18 +261,30 @@ def _draw_prompt_editor(scene, bounds, x, y, width, height, scale, region,
                         hint='Enter for a new line · Ctrl+Enter to run'):
     editor = _prompt_editor(scene)
     size = 13 * scale
+    input_label = tr('Type text')
+    input_width = _prompt_measure(input_label, 11 * scale) + 14 * scale
+    clear_room = 24 * scale if bounds.get('prompt_clear') else 0
+    if width >= input_width + 110 * scale:
+        button = (x + width - input_width - 20 * scale - clear_room,
+                  y + height - 27 * scale, input_width, 20 * scale)
+        bounds['native_input_button'] = button
+        _draw_rounded_box(*button, 8 * scale, fill_color=(.13, .20, .29, 1),
+                          border_color=(.26, .39, .54, 1))
+        _draw_text_centered(input_label, *button, size=11 * scale, color=(.75, .88, 1, 1))
+    else:
+        input_width = 0
     line_height = max(16 * scale, max(9, int(size)) + 3 * scale)
     geometry = dict(x=x + 12 * scale, top=y + height - 22 * scale,
-                    width=max(1, width - 48 * scale), size=size, line_height=line_height,
+                    width=max(1, width - 48 * scale - input_width - clear_room), size=size, line_height=line_height,
                     visible=max(1, int((height - 20 * scale) / line_height)),
                     bottom=y + 6 * scale, region=region.as_pointer())
     bounds['prompt_editor'] = geometry
     measure = _prompt_geometry(editor, geometry)
     focused = HUD_STATE['typing'] and HUD_STATE.get('text_region') == region.as_pointer()
     if not editor.text and not focused:
-        _draw_text(placeholder, geometry['x'], geometry['top'], size=size, color=(.42, .48, .58, 1))
+        _draw_text(tr(placeholder), geometry['x'], geometry['top'], size=size, color=(.42, .48, .58, 1))
         if hint:
-            _draw_text(hint, geometry['x'], geometry['top'] - line_height, size=10 * scale,
+            _draw_text(tr(hint), geometry['x'], geometry['top'] - line_height, size=10 * scale,
                        color=(.30, .36, .46, 1))
         return
     a, b = editor.selection
@@ -364,6 +378,15 @@ def _handle_prompt_event(context, event, bounds, rx, ry, region_key):
             editor.row_hint = max(0, min(len(editor.lines) - 1, row))
         return changed()
     if event.type == 'LEFTMOUSE' and event.value in ('PRESS', 'DOUBLE_CLICK') and inside(bounds.get('prompt')):
+        if inside(bounds.get('native_input_button')) or (
+            simplified_chinese() and not editor.text and not event.shift
+        ):
+            for area in context.screen.areas:
+                for region in area.regions:
+                    if region.as_pointer() == region_key:
+                        with context.temp_override(area=area, region=region):
+                            bpy.ops.blendrelay.native_prompt_input('INVOKE_DEFAULT')
+                        return {'RUNNING_MODAL'}
         HUD_STATE['typing'] = True
         HUD_STATE['text_region'] = region_key
         if inside(bounds.get('prompt_clear')):
@@ -469,20 +492,22 @@ def _submit_agent_prompt(context):
     scene = context.scene
     backend = getattr(scene, 'blendrelay_agent_backend', 'CODEX')
     agent_name = {'ANTIGRAVITY': 'Antigravity', 'CODEX': 'Codex', 'CLAUDE': 'Claude',
-                  'OPENCODE': 'OpenCode'}.get(backend, 'AI agent')
+                  'OPENCODE': 'OpenCode'}.get(backend, tr('AI agent'))
 
     if not getattr(scene, 'blendrelay_codex_prompt', '').strip():
         HUD_STATE['typing'] = True
-        HUD_STATE['flash_msg'] = f'Enter a prompt for {agent_name}'
+        HUD_STATE['flash_msg'] = tr('Enter a prompt for {agent}', agent=agent_name)
         HUD_STATE['flash_time'] = time.monotonic()
         return False
 
     try:
         result = bpy.ops.blendrelay.send_to_agent()
     except RuntimeError as error:
-        message = str(error).strip().splitlines()[0] if str(error).strip() else 'Could not start agent'
-        if message.startswith('Error: '):
-            message = message[7:]
+        message = str(error).strip().splitlines()[0] if str(error).strip() else tr('Could not start agent')
+        for prefix in ('Error: ', tr('Error: ')):
+            if message.startswith(prefix):
+                message = message[len(prefix):]
+                break
         HUD_STATE['typing'] = True
         HUD_STATE['flash_msg'] = message
         HUD_STATE['flash_time'] = time.monotonic()
@@ -518,7 +543,7 @@ def _toggle_system_console():
             return True
         except (AttributeError, RuntimeError):
             pass
-    HUD_STATE['flash_msg'] = 'Console logs: check launch terminal'
+    HUD_STATE['flash_msg'] = tr('Console logs: check launch terminal')
     HUD_STATE['flash_time'] = time.monotonic()
     print(
         '[BlendRelay] System console toggle is unavailable on this platform; '
@@ -533,6 +558,8 @@ def _toggle_system_console():
 def draw_viewport_hud():
     """Render the unique BlendRelay floating AI command bar over the 3D Viewport."""
     context = bpy.context
+    from . import ai_editor
+    ai_editor.draw_dock_preview(context)
     scene = getattr(context, 'scene', None)
     if not scene or not getattr(scene, 'blendrelay_show_viewport_hud', False):
         return
@@ -642,14 +669,14 @@ def draw_viewport_hud():
     if is_running:
         pulse = 0.5 + 0.5 * math.sin(time.monotonic() * 5.0)
         _draw_circle(status_x, status_y, 4.5 * scale, (0.85 + 0.15 * pulse, 0.25, 0.35, 1.0))
-        _draw_text("RUNNING TASK...", status_x + 8.0 * scale, top_y + 6.0 * scale, size=11 * scale, color=(0.95, 0.45, 0.45, 1.0))
+        _draw_text(tr("RUNNING TASK..."), status_x + 8.0 * scale, top_y + 6.0 * scale, size=11 * scale, color=(0.95, 0.45, 0.45, 1.0))
     elif bridge_ui.STATE.get('connection') and bridge_ui.STATE.get('online'):
         # `online` means the runtime answered; a reconnect attempt alone is not READY.
         _draw_circle(status_x, status_y, 4.0 * scale, (0.1, 0.9, 0.45, 1.0))
-        _draw_text("READY", status_x + 8.0 * scale, top_y + 6.0 * scale, size=11 * scale, color=(0.4, 0.9, 0.6, 1.0))
+        _draw_text(tr("READY"), status_x + 8.0 * scale, top_y + 6.0 * scale, size=11 * scale, color=(0.4, 0.9, 0.6, 1.0))
     else:
         _draw_circle(status_x, status_y, 4.0 * scale, (0.5, 0.55, 0.65, 0.8))
-        _draw_text("STANDBY", status_x + 8.0 * scale, top_y + 6.0 * scale, size=11 * scale, color=(0.55, 0.62, 0.72, 1.0))
+        _draw_text(tr("STANDBY"), status_x + 8.0 * scale, top_y + 6.0 * scale, size=11 * scale, color=(0.55, 0.62, 0.72, 1.0))
 
     # Right side controls: Close, Console, Zoom (+/-)
     close_w = 24.0 * scale
@@ -675,7 +702,7 @@ def draw_viewport_hud():
         border_color=(0.30, 0.40, 0.55, 0.6),
         border_width=max(0.8, 1.0 * scale),
     )
-    _draw_text_centered("🗲 Console", con_x, top_y, con_w, top_h, size=10 * scale, color=(0.85, 0.90, 0.95, 1.0))
+    _draw_text_centered(tr("🗲 Console"), con_x, top_y, con_w, top_h, size=10 * scale, color=(0.85, 0.90, 0.95, 1.0))
 
     # Scale Zoom Controls: [+] [ 100% ] [-]
     btn_z_w = 20.0 * scale
@@ -735,7 +762,7 @@ def draw_viewport_hud():
             border_color=(1.0, 0.4, 0.4, 0.9),
             border_width=max(1.0, 1.2 * scale),
         )
-        _draw_text_centered("✖ STOP", btn_x, btn_y, btn_w, btn_h, size=11 * scale, color=(1.0, 1.0, 1.0, 1.0))
+        _draw_text_centered(tr("✖ STOP"), btn_x, btn_y, btn_w, btn_h, size=11 * scale, color=(1.0, 1.0, 1.0, 1.0))
         prompt_w = btn_x - prompt_x - 10.0 * scale
     else:
         btn_run_w = 94.0 * scale
@@ -752,7 +779,7 @@ def draw_viewport_hud():
             border_color=c_border,
             border_width=max(1.0, 1.5 * scale),
         )
-        _draw_text_centered("✦ RUN", btn_run_x, btn_y, btn_run_w, btn_h, size=11 * scale, color=(1.0, 1.0, 1.0, 1.0))
+        _draw_text_centered(tr("✦ RUN"), btn_run_x, btn_y, btn_run_w, btn_h, size=11 * scale, color=(1.0, 1.0, 1.0, 1.0))
 
         prompt_w = btn_run_x - prompt_x - 10.0 * scale
 
@@ -805,12 +832,53 @@ def draw_viewport_hud():
 
 # ── Interactive Modal Controller ────────────────────────────────────────────
 
+class BR_OT_NativePromptInput(bpy.types.Operator):
+    """Insert text using Blender's native input method support."""
+    bl_idname = 'blendrelay.native_prompt_input'
+    bl_label = 'Type text'
+    bl_options = {'INTERNAL'}
+
+    text: bpy.props.StringProperty(options={'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        self.text = ''
+        self.scene_pointer = context.scene.as_pointer()
+        HUD_STATE['typing'] = False
+        HUD_STATE['text_drag'] = None
+        _prompt_pointer(context, False)
+        result = context.window_manager.invoke_props_dialog(
+            self, width=450, title=tr('Type text'), confirm_text=tr('Insert into draft'),
+        )
+        HUD_STATE['native_input'] = 'RUNNING_MODAL' in result
+        return result
+
+    def draw(self, context):
+        self.layout.label(text=tr('Use your input method, then insert the text into the draft.'))
+        field = self.layout.row()
+        field.activate_init = True
+        field.prop(self, 'text', text='')
+
+    def execute(self, context):
+        HUD_STATE['native_input'] = False
+        if not self.text or context.scene.as_pointer() != getattr(self, 'scene_pointer', None):
+            return {'CANCELLED'}
+        editor = _prompt_editor(context.scene)
+        editor.replace(self.text)
+        context.scene.blendrelay_codex_prompt = editor.text
+        return {'FINISHED'}
+
+    def cancel(self, context):
+        HUD_STATE['native_input'] = False
+
+
 class AF_OT_ViewportHUDModal(bpy.types.Operator):
-    """Interactive controller for the BlendRelay 3D Viewport floating AI command bar."""
+    tr("""Interactive controller for the BlendRelay 3D Viewport floating AI command bar.""")
     bl_idname = 'blendrelay.viewport_hud_modal'
-    bl_label = 'BlendRelay Viewport HUD'
+    bl_label = tr('BlendRelay Viewport HUD')
 
     def modal(self, context, event):
+        if HUD_STATE['native_input']:
+            return {'PASS_THROUGH'}
         from . import ai_editor
         scene = getattr(context, 'scene', None)
         hud_shown = bool(scene and getattr(scene, 'blendrelay_show_viewport_hud', False))
@@ -825,6 +893,8 @@ class AF_OT_ViewportHUDModal(bpy.types.Operator):
 
         # Find the VIEW_3D area and WINDOW region containing the cursor
         mx, my = event.mouse_x, event.mouse_y
+        if ai_editor.handle_dock_drag(context, event) or ai_editor.handle_header_event(context, event):
+            return {'RUNNING_MODAL'}
         target_area = None
         target_region = None
 
@@ -1115,6 +1185,7 @@ def _after_file_load(*_):
     """
     HUD_STATE['modal_active'] = False
     HUD_STATE['typing'] = False
+    HUD_STATE['native_input'] = False
     HUD_STATE['dragging'] = None
     HUD_STATE['text_drag'] = None
     from . import ai_editor
@@ -1150,6 +1221,7 @@ def unregister_hud():
         HUD_STATE['handler'] = None
     HUD_STATE['modal_active'] = False
     HUD_STATE['typing'] = False
+    HUD_STATE['native_input'] = False
     HUD_STATE['dragging'] = None
 
 
