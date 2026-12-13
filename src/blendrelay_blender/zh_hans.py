@@ -457,3 +457,15 @@ MESSAGES.update({
     "The workspace is too small to dock here.": "工作区太小，无法停靠到这里。",
     "Stop the task before moving the chat.": "请先停止任务，再移动聊天区。",
 })
+
+
+MESSAGES.update({
+    "Optimize prompt": "优化指令",
+    "Optimizing…": "优化中…",
+    "Restore original": "恢复原稿",
+    "Optimized draft": "优化后的草稿",
+    "Write a draft first.": "请先输入指令。",
+    "Codex is required to optimize the draft.": "请先在设置中配置 Codex，再优化指令。",
+    "The draft changed. Your current text was kept.": "草稿已修改，保留当前内容。",
+    "Could not optimize. Your draft was kept.": "优化失败，原稿已保留。",
+})

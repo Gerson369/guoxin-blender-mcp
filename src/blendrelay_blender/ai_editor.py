@@ -10,6 +10,7 @@ Input is handled by the viewport HUD's modal operator, which calls handle_event.
 import math
 from pathlib import Path
 import re
+import queue
 import threading
 import time
 import bpy
@@ -31,6 +32,9 @@ STATE = {
     'payload': {},       # click key -> data (suggestion text, text to copy)
     'hover': None,
     'dock_drag': None,
+    'rewrite_job': None,
+    'rewrite_originals': {},
+    'rewrite_scroll': 0,
     'pressed': None,     # the control the mouse button went down on
     'scroll': 0.0,       # pixels scrolled up from the newest message
     'scroll_drag': None, # {'region', 'grab'} while the conversation's scrollbar is held
@@ -610,6 +614,7 @@ def _tick():
         scene = getattr(bpy.context, 'scene', None)
         if scene is not None:
             _sync_chat(scene)
+            _poll_rewrite(scene)
         if found:
             hud.ensure_hud_modal()
             chat_images.load_pending()
@@ -1344,6 +1349,95 @@ def _chip(bounds, key, x, y, label, s, max_width):
     return width
 
 
+def _rewrite_original(scene):
+    entry = STATE['rewrite_originals'].get(scene.as_pointer())
+    return entry[1] if entry and entry[0] == scene else None
+
+
+def _rewrite_label(scene):
+    if STATE['rewrite_job'] is not None:
+        return tr('Optimizing…')
+    return tr('Restore original' if _rewrite_original(scene) is not None else 'Optimize prompt')
+
+
+def _request_rewrite(context):
+    from . import bridge_ui, prompt_rewrite, setup_check
+    scene = context.scene
+    if _running() or STATE['rewrite_job'] is not None:
+        return
+    if (original := _rewrite_original(scene)) is not None:
+        scene.blendrelay_codex_prompt = original
+        STATE['rewrite_originals'].pop(scene.as_pointer(), None)
+        STATE['rewrite_scroll'] = 0
+        tag_redraw()
+        return
+    draft = scene.blendrelay_codex_prompt
+    if not draft.strip():
+        _flash(tr('Write a draft first.'))
+        return
+    executable = setup_check.find_executable(
+        scene.blendrelay_codex_path.strip() or bridge_ui.default_codex_path())
+    if not executable:
+        _flash(tr('Codex is required to optimize the draft.'))
+        return
+    replies = queue.SimpleQueue()
+    STATE['rewrite_job'] = (scene, draft, replies)
+
+    def work():
+        try:
+            replies.put(prompt_rewrite.rewrite(executable, draft))
+        except Exception:
+            replies.put(None)
+
+    threading.Thread(target=work, name='blendrelay-prompt-rewrite', daemon=True).start()
+    tag_redraw()
+
+
+def _poll_rewrite(scene):
+    job = STATE['rewrite_job']
+    if job is None:
+        return
+    owner, draft, replies = job
+    try:
+        result = replies.get_nowait()
+    except queue.Empty:
+        return
+    STATE['rewrite_job'] = None
+    if owner != scene or scene.blendrelay_codex_prompt != draft:
+        _flash(tr('The draft changed. Your current text was kept.'))
+    elif result is None:
+        _flash(tr('Could not optimize. Your draft was kept.'))
+    elif result != draft:
+        STATE['rewrite_originals'][scene.as_pointer()] = (scene, draft)
+        scene.blendrelay_codex_prompt = result
+        STATE['rewrite_scroll'] = 0
+    tag_redraw()
+
+
+def _draw_rewrite_preview(bounds, scene, x, width, room, scale, y, measure_only=False):
+    if _rewrite_original(scene) is None:
+        return 0
+    line_height = 17 * scale
+    rows = _wrap(scene.blendrelay_codex_prompt, width - 26 * scale, 12 * scale) or ['']
+    visible = min(len(rows), max(1, int(min(room * .27, 240 * scale) / line_height)))
+    height = (visible + 1) * line_height + 12 * scale
+    if measure_only:
+        return height
+    max_scroll = max(0, len(rows) - visible)
+    start = min(max_scroll, STATE['rewrite_scroll'])
+    STATE['rewrite_scroll'] = start
+    bounds['rewrite_preview'] = (x, y, width, height)
+    bounds['rewrite_scroll_max'] = max_scroll
+    _box(x, y, width, height, 8 * scale, SURFACE, BORDER)
+    title = tr('Optimized draft')
+    if max_scroll:
+        title += '  ' + tr('{first}–{last} / {total}', first=start + 1, last=start + visible, total=len(rows))
+    _text(title, x + 12 * scale, y + height - 16 * scale, 11 * scale, ACCENT)
+    for index, line in enumerate(rows[start:start + visible]):
+        _text(line, x + 12 * scale, y + height - (32 * scale + index * line_height), 12 * scale, TEXT)
+    return height
+
+
 def _draw_composer_options(bounds, scene, width, scale, agent):
     """The options band sits directly above the native prompt, outside the transcript."""
     height = 32 * scale
@@ -1354,6 +1448,12 @@ def _draw_composer_options(bounds, scene, width, scale, agent):
     _box(*button, 8 * scale, SURFACE_HI if hover else SURFACE, BORDER)
     hud._draw_text_centered('+', *button, size=15 * scale, color=TEXT)
     x += 32 * scale
+    label = _rewrite_label(scene)
+    rewrite_width = _measure(label, 11 * scale) + 19 * scale
+    rewrite_box = (width - rewrite_width - 8 * scale, y, rewrite_width, 26 * scale)
+    hover = _click(bounds, 'rewrite', rewrite_box)
+    _box(*rewrite_box, 8 * scale, SURFACE_HI if hover else SURFACE, BORDER)
+    hud._draw_text_centered(label, *rewrite_box, size=11 * scale, color=ACCENT)
     model_path, model = _model_chip(scene, scene.blendrelay_agent_backend)
     STATE['payload']['agent'] = 'scene.blendrelay_agent_backend'
     STATE['payload']['model'] = model_path
@@ -1364,7 +1464,7 @@ def _draw_composer_options(bounds, scene, width, scale, agent):
         choices.append(('model', model))
     choices.append(('workflow', workflow))
     for index, (key, label) in enumerate(choices):
-        available = (width - x - 8 * scale) / (len(choices) - index)
+        available = (rewrite_box[0] - x - 6 * scale) / (len(choices) - index)
         used = _chip(bounds, key, x, y, label, scale, available)
         x += used + (6 * scale if used else 0)
     return height
@@ -1506,7 +1606,9 @@ def draw_editor():
     # The conversation is drawn first; the header and composer bands then cover any overflow.
     composer_top = _draw_chat_attachments(bounds, scene, x, width, s,
                                   measure_only=True)
-    conv_bottom, conv_top = max(32 * s, composer_top) + 8 * s, rh - header_h
+    preview_y = max(32 * s, composer_top) + 6 * s
+    preview_h = _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y, measure_only=True)
+    conv_bottom, conv_top = preview_y + preview_h + 4 * s, rh - header_h
     bounds['conv'] = (0, conv_bottom, rw, conv_top - conv_bottom)
     if activity() or running:
         _draw_conversation(bounds, x, width, conv_bottom, conv_top, s, running, agent)
@@ -1518,6 +1620,7 @@ def draw_editor():
     _draw_header(bounds, rw, rh, header_h, s, running, online)
     _draw_composer_options(bounds, scene, rw, s, agent)
     _draw_chat_attachments(bounds, scene, x, width, s)
+    _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y)
 
     above = conv_bottom + 2 * s
     if STATE['scroll'] > 30 * s:
@@ -1552,6 +1655,10 @@ def _send(context):
     if _running() or not hud._submit_agent_prompt(context):
         return {'CANCELLED'}
     from . import bridge_ui
+    STATE['rewrite_originals'].pop(context.scene.as_pointer(), None)
+    job = STATE['rewrite_job']
+    if job and job[0] == context.scene:
+        STATE['rewrite_job'] = None
     context.scene.blendrelay_codex_prompt = ''
     bridge_ui.detach_sent_references(context.scene)
     STATE['scroll'] = 0.0
@@ -1738,7 +1845,14 @@ def _send_after_native_edit(window, scene, stop):
 def _activate(context, area, region, key):
     name, _, argument = key.partition(':')
     payload = STATE['payload'].get(key)
-    if name == 'attach':
+    if name == 'rewrite':
+        window, scene = context.window, context.scene
+        def request():
+            if window.scene == scene:
+                with bpy.context.temp_override(window=window):
+                    _request_rewrite(bpy.context)
+        bpy.app.timers.register(request, first_interval=0)
+    elif name == 'attach':
         with context.temp_override(area=area, region=region):
             bpy.ops.blendrelay.browse_reference_image('INVOKE_DEFAULT')
     elif name in ('agent', 'model', 'workflow'):
@@ -1900,6 +2014,11 @@ def handle_event(context, event, area, region, rx, ry):
         area.tag_redraw()
         return {'RUNNING_MODAL'}
 
+    if event.type in ('WHEELUPMOUSE', 'WHEELDOWNMOUSE') and inside(bounds.get('rewrite_preview')):
+        delta = 3 if event.type == 'WHEELDOWNMOUSE' else -3
+        STATE['rewrite_scroll'] = max(0, min(bounds['rewrite_scroll_max'], STATE['rewrite_scroll'] + delta))
+        area.tag_redraw()
+        return {'RUNNING_MODAL'}
     if event.type in ('WHEELUPMOUSE', 'WHEELDOWNMOUSE'):
         STATE['scroll'] += (60 if event.type == 'WHEELUPMOUSE' else -60) * s
         area.tag_redraw()
@@ -1929,7 +2048,12 @@ def handle_event(context, event, area, region, rx, ry):
         # Controls act on release, like Blender's own buttons. A menu opened on press
         # would take the release as a choice and change the setting by accident.
         pressed, STATE['pressed'] = STATE.get('pressed'), None
-        if hit and hit == pressed:
+        began_rewrite = False
+        if hit == 'rewrite':
+            left, bottom, width, height = bounds['click'][hit]
+            px, py = event.mouse_prev_press_x - region.x, event.mouse_prev_press_y - region.y
+            began_rewrite = left <= px <= left + width and bottom <= py <= bottom + height
+        if hit and (hit == pressed or began_rewrite):
             _activate(context, area, region, hit)
         area.tag_redraw()
         return {'RUNNING_MODAL'}
@@ -2094,6 +2218,8 @@ def unregister():
     STATE['sidebars'].clear()
     STATE['lightbox'] = None
     STATE['dock_drag'] = None
+    STATE['rewrite_job'] = None
+    STATE['rewrite_originals'].clear()
     chat_images.clear()
     for cls in _classes:
         try:
