@@ -13,9 +13,10 @@ bl_info = {
 }
 
 def register():
-    from . import asset_check, bridge_ui as ui, game_assets, localization
+    from . import asset_check, bridge_ui as ui, game_assets, localization, scene_references
     localization.register()
     try:
+        scene_references.register()
         ui.register()
         game_assets.register()
         asset_check.register()
@@ -24,10 +25,11 @@ def register():
         raise
 
 def unregister():
-    from . import asset_check, bridge_ui as ui, game_assets, localization
+    from . import asset_check, bridge_ui as ui, game_assets, localization, scene_references
     try:
         asset_check.unregister()
         game_assets.unregister()
         ui.unregister()
+        scene_references.unregister()
     finally:
         localization.unregister()

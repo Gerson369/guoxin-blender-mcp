@@ -17,7 +17,7 @@ import bpy
 from .localization import simplified_chinese, tr, tr_template
 import gpu
 from gpu_extras.batch import batch_for_shader
-from . import agent_stream, chat_images, chat_store, conversation, native_composer, setup_check
+from . import agent_stream, chat_images, chat_store, conversation, native_composer, scene_references, setup_check
 from . import viewport_hud as hud
 from .prompt_editor import wrap_lines
 
@@ -1792,13 +1792,22 @@ def _draw_chat_attachments(bounds, scene, x, width, s, measure_only=False, start
     """Show attachment previews only when the draft has images."""
     from . import bridge_ui
     refs = bridge_ui.reference_images(scene)
-    if not refs:
+    attached = tuple(scene_references.entries(scene))
+    if not refs and not attached:
         return 0
     y = start if start is not None else (COMPOSER_TOOLBAR_HEIGHT + 5) * s
     tile = (32 if compact else 52) * s
-    height = tile + 10 * s
+    image_height = (tile + 10 * s) if refs else 0
+    scene_height = 32 * s if attached else 0
     if measure_only:
-        return y + height
+        return y + image_height + scene_height
+
+    if attached:
+        _, kind, item = attached[0]
+        caption = scene_references.label(kind, item.name)
+        if len(attached) > 1:
+            caption = tr('{count} scene references', count=len(attached)) + ' · ' + item.name
+        _chip(bounds, 'scene_refs', x, y + image_height + 4 * s, caption, s, width)
 
     # Attached images: thumbnails that open large, each with a remove button.
     gap = 8 * s
@@ -1818,7 +1827,7 @@ def _draw_chat_attachments(bounds, scene, x, width, s, measure_only=False, start
             _lines([(bx - 2.6 * s, by - 2.6 * s), (bx + 2.6 * s, by + 2.6 * s)], WHITE, 1.4 * s)
         cx += tile + gap
 
-    return y + height
+    return y + image_height + scene_height
 
 
 def _round_button(bounds, key, cx, cy, radius, s):
@@ -2035,7 +2044,8 @@ def _queue_followup(context):
         return
     STATE['queued_followup'] = dict(
         scene=scene.as_pointer(), file=bpy.data.filepath, run=run_id, draft=draft,
-        attachments=tuple(bridge_ui.reference_images(scene)), chat=_chat['id'], ready=False,
+        attachments=tuple(bridge_ui.reference_images(scene)), scene_refs=scene_references.snapshot(scene),
+        chat=_chat['id'], ready=False,
     )
     tag_redraw()
 
@@ -2067,7 +2077,8 @@ def _poll_queued_followup(context):
     scene = context.scene
     if (_queued_for(scene) is None or (pending['chat'] and pending['chat'] != _chat['id'])
             or scene.blendrelay_codex_prompt != pending['draft']
-            or tuple(bridge_ui.reference_images(scene)) != pending['attachments']):
+            or tuple(bridge_ui.reference_images(scene)) != pending['attachments']
+            or scene_references.snapshot(scene) != pending['scene_refs']):
         STATE['queued_followup'] = None
         _flash(tr('Queue cleared. Review and send your current draft again.'))
         tag_redraw()
@@ -2149,7 +2160,7 @@ def draw_prompt_field(layout, context, *, attachment=False):
     row = layout.row(align=True)
     row.ui_units_x = max(4, (left - inset - 8 * scale) / (20 * scale))
     if attachment:
-        row.operator('blendrelay.browse_reference_image', text='', icon='ADD')
+        row.menu('BLENDRELAY_MT_chat_attachments', text='', icon='ADD')
         row.menu('BLENDRELAY_MT_capture', text='', icon='IMAGE_DATA')
     placeholder = tr('Write a follow-up…' if not attachment and _running() else 'Type your message…')
     if not attachment and _suggestion_visible(context.scene):
@@ -2333,7 +2344,7 @@ def _activate(context, area, region, key):
     name, _, argument = key.partition(':')
     editor = STATE['native']
     if editor and name in {'agent', 'model', 'workflow', 'composer_options', 'followup_menu',
-                           'capture_viewport', 'dock_grip', 'more', 'history'}:
+                           'capture_viewport', 'attach', 'scene_refs', 'dock_grip', 'more', 'history'}:
         editor.sync(context.scene)
         STATE['native_menu'] = True
         editor.set_visible(False)
@@ -2376,9 +2387,10 @@ def _activate(context, area, region, key):
     elif name == 'capture_viewport':
         with context.temp_override(area=area, region=region):
             bpy.ops.wm.call_menu('INVOKE_DEFAULT', name='BLENDRELAY_MT_capture')
-    elif name == 'attach':
+    elif name in ('attach', 'scene_refs'):
+        menu = 'BLENDRELAY_MT_chat_attachments' if name == 'attach' else 'BLENDRELAY_MT_scene_references'
         with context.temp_override(area=area, region=region):
-            bpy.ops.blendrelay.browse_reference_image('INVOKE_DEFAULT')
+            bpy.ops.wm.call_menu('INVOKE_DEFAULT', name=menu)
     elif name == 'composer_options':
         def draw(menu, _context):
             scene = context.scene

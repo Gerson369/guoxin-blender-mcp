@@ -880,10 +880,10 @@ _tool_header_areas = {}
 
 
 def viewport_input_enabled(context, area):
-    from . import ai_workspace
+    from . import ai_editor, ai_workspace
     scene = getattr(context, 'scene', None)
     return bool(scene and area and area.type == 'VIEW_3D' and scene.blendrelay_show_viewport_hud
-                and not ai_workspace.is_active(context))
+                and not ai_workspace.is_active(context) and ai_editor.viewport_settings_visible(context))
 
 
 def _sync_viewport_input(window, restore=False):

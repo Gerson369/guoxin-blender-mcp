@@ -337,6 +337,79 @@ def _watch_tabs():
     bpy.msgbus.subscribe_rna(key=(bpy.types.Window, 'workspace'), owner=_OWNER, args=(), notify=_build_when_shown)
 
 
+_layout_jobs = {}
+
+
+def _open_below(window, screen, preferred):
+    from . import ai_editor, viewport_hud
+    if window.screen != screen or any(ai_editor.ai_areas(screen)):
+        return
+    views = [area for area in screen.areas if area.type == 'VIEW_3D']
+    viewport = next((area for area in views if area.as_pointer() == preferred), None)
+    if viewport is None:
+        viewport = max(views, key=lambda area: area.width * area.height, default=None)
+    if viewport is None or viewport.height < 300 or viewport.width < ai_editor.MIN_WIDTH:
+        ai_editor._flash(tr('The workspace is too small to dock here.'))
+        return
+    old_areas = {area.as_pointer() for area in screen.areas}
+    share = max(.34, min(.48, 225 / viewport.height))
+    # Restore the normal viewport tool header before Blender copies the area.
+    viewport_hud._sync_viewport_input(window, restore=True)
+    with bpy.context.temp_override(window=window, screen=screen, area=viewport):
+        if 'FINISHED' not in bpy.ops.screen.area_split(direction='HORIZONTAL', factor=share):
+            return
+    split = next(area for area in screen.areas if area.as_pointer() not in old_areas)
+    chat = min((viewport, split), key=lambda area: area.y)
+    with bpy.context.temp_override(window=window, screen=screen, area=chat):
+        chat.ui_type = TREE_ID
+        chat.spaces.active.node_tree = ai_editor._tree()
+    ai_editor.set_sidebar(window, chat, False)
+    for area in screen.areas:
+        area.tag_redraw()
+
+
+def queue_layout_chat(window, preferred=None):
+    if not window:
+        return
+    screen = window.screen
+    key = screen.as_pointer()
+    if key in _layout_jobs:
+        return
+    pointer = preferred.as_pointer() if preferred and preferred.type == 'VIEW_3D' else None
+
+    def open_area():
+        _layout_jobs.pop(key, None)
+        try:
+            _open_below(window, screen, pointer)
+        except (ReferenceError, RuntimeError, ValueError) as error:
+            print('[BlendRelay] Could not open chat below the viewport:', error, flush=True)
+
+    _layout_jobs[key] = open_area
+    bpy.app.timers.register(open_area, first_interval=.05)
+
+
+class BR_OT_OpenLayoutChat(bpy.types.Operator):
+    bl_idname = 'blendrelay.open_layout_chat'
+    bl_label = 'Open BlendRelay Below'
+    bl_description = 'Open the full chat under the 3D viewport in the current workspace'
+
+    @classmethod
+    def poll(cls, context):
+        from . import ai_editor
+        screen = context.screen
+        return bool(context.window and screen and not any(ai_editor.ai_areas(screen))
+                    and any(area.type == 'VIEW_3D' for area in screen.areas))
+
+    def execute(self, context):
+        queue_layout_chat(context.window, context.area)
+        return {'FINISHED'}
+
+
+def _viewport_chat_button(self, context):
+    if not is_active(context) and BR_OT_OpenLayoutChat.poll(context):
+        self.layout.operator(BR_OT_OpenLayoutChat.bl_idname, text='BlendRelay', icon='TRIA_DOWN')
+
+
 class BR_OT_OpenWorkspace(bpy.types.Operator):
     bl_idname = 'blendrelay.open_workspace'
     bl_label = 'BlendRelay Workspace'
@@ -389,12 +462,13 @@ def _menu(self, context):
 
 
 def register():
-    for cls in (BR_OT_OpenWorkspace, BR_OT_DockChat, BLENDRELAY_MT_dock_position):
+    for cls in (BR_OT_OpenWorkspace, BR_OT_OpenLayoutChat, BR_OT_DockChat, BLENDRELAY_MT_dock_position):
         bpy.utils.register_class(cls)
     for name in ('TOPBAR_MT_workspace_menu',):
         menu = getattr(bpy.types, name, None)
         if menu:
             menu.append(_menu)
+    bpy.types.VIEW3D_HT_header.append(_viewport_chat_button)
     if _after_load not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_after_load)
     _add_tab_soon()
@@ -403,6 +477,11 @@ def register():
 def unregister():
     global _dock_job
     _dock_job = None
+    bpy.types.VIEW3D_HT_header.remove(_viewport_chat_button)
+    for timer in _layout_jobs.values():
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
+    _layout_jobs.clear()
     for timer in (_finish_layout, _add_tab, _start_dock, _split_dock, _finish_dock):
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
@@ -416,5 +495,5 @@ def unregister():
                 menu.remove(_menu)
             except ValueError:
                 pass
-    for cls in (BLENDRELAY_MT_dock_position, BR_OT_DockChat, BR_OT_OpenWorkspace):
+    for cls in (BLENDRELAY_MT_dock_position, BR_OT_DockChat, BR_OT_OpenLayoutChat, BR_OT_OpenWorkspace):
         bpy.utils.unregister_class(cls)
