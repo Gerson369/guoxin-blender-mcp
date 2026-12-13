@@ -17,7 +17,7 @@ import bpy
 from .localization import simplified_chinese, tr, tr_template
 import gpu
 from gpu_extras.batch import batch_for_shader
-from . import agent_stream, chat_images, chat_store, conversation, setup_check
+from . import agent_stream, chat_images, chat_store, conversation, native_composer, setup_check
 from . import viewport_hud as hud
 from .prompt_editor import wrap_lines
 
@@ -25,9 +25,18 @@ TREE_ID = 'BlendRelayAITreeType'
 TREE_NAME = 'BlendRelay AI'
 ITEM_LIMIT = 600
 MIN_WIDTH = 240  # Narrowest canvas the chat is drawn in, before UI scale.
+CHAT_WIDTH = 760
+CHAT_INSET = 12
+COMPOSER_TOOLBAR_HEIGHT = 40
+COMPOSER_PANEL = (0.16, 0.18, 0.21, 1.0)
 
 STATE = {
     'handler': None,
+    'native': None,
+    'native_area': None,
+    'native_scene': None,
+    'native_rect': None,
+    'native_menu': False,
     'bounds': {},        # region pointer -> hit boxes of the last draw
     'payload': {},       # click key -> data (suggestion text, text to copy)
     'hover': None,
@@ -578,12 +587,57 @@ def set_sidebar(window, area, show):
         space.show_region_ui = show
 
 
+def _close_native_composer():
+    editor = STATE['native']
+    if editor:
+        try:
+            editor.sync(STATE['native_scene'])
+        except ReferenceError:
+            pass
+        editor.close()
+    STATE.update(native=None, native_area=None, native_scene=None, native_rect=None, native_menu=False)
+
+
+def _sync_native_composer(window_manager):
+    if not native_composer.SUPPORTED:
+        return
+    windows = window_manager.windows
+    window = windows[0] if len(windows) == 1 else None
+    scale = _ui_scale()
+    area = next((area for area in window.screen.areas if is_ai_area(area)
+                 and area.width >= MIN_WIDTH * scale and area.height >= 220 * scale), None) if window else None
+    cocoa = native_composer.window_content(window) if area else None
+    if cocoa is None:
+        _close_native_composer()
+        return
+    _, host, frame, sx, sy = cocoa
+    editor = STATE['native']
+    if STATE['native_area'] != area.as_pointer() or STATE['native_scene'] != window.scene or not editor or editor.host != host:
+        _close_native_composer()
+        scene = window.scene
+        editor = native_composer.Composer(host, 16 * scale * sy, scene.blendrelay_codex_prompt,
+                                          lambda: _use_followup(scene, 0))
+        STATE.update(native=editor, native_area=area.as_pointer(), native_scene=scene)
+    editor.sync(window.scene)
+    rect = STATE['native_rect']
+    editor.set_visible(rect is not None and STATE['lightbox'] is None and not STATE['native_menu'])
+    if rect:
+        x, y, width, height = rect
+        if native_composer.call(host, 'isFlipped', native_composer.ct.c_bool):
+            y = frame.height / sy - y - height
+        editor.set_font(16 * scale * sy)
+        editor.set_frame((x * sx, y * sy, width * sx, height * sy))
+        if STATE['hover'] and editor.under_pointer():
+            STATE['hover'] = None
+
+
 def _tick():
     """Give empty AI editors a tree (so the header shows its name, not New) and keep them redrawn."""
     if STATE['handler'] is None:
         return None
     found = False
     try:
+        _sync_native_composer(bpy.context.window_manager)
         for window in bpy.context.window_manager.windows:
             for area in window.screen.areas:
                 if not is_ai_area(area):
@@ -596,7 +650,11 @@ def _tick():
                     # The node tools have nothing to act on and would cover the chat header.
                     with bpy.context.temp_override(window=window, screen=window.screen, area=area):
                         space.show_region_toolbar = False
-                _ensure_bottom_header(window, area)
+                if area.as_pointer() == STATE['native_area']:
+                    if space.show_region_header:
+                        space.show_region_header = False
+                else:
+                    _ensure_bottom_header(window, area)
                 pointer = area.as_pointer()
                 if pointer not in STATE['areas']:
                     # An editor that has just become a chat starts with its sidebar closed. A node
@@ -635,7 +693,7 @@ def _tick():
         pass
     if found and chat_images.pending():
         return .05
-    return .1 if found and _running() else .25
+    return .08 if STATE['native'] else .1 if found and _running() else .25
 
 
 # ── Drawing primitives ───────────────────────────────────────────────────────
@@ -1153,7 +1211,7 @@ def _draw_working(x, top, s, agent):
         _text(detail, x + 50 * s + _measure(label, 12 * s), _baseline(top, 24 * s, 12 * s), 12 * s, FAINT)
 
 
-def _draw_conversation(bounds, x, width, bottom, top, s, running, agent):
+def _draw_conversation(bounds, x, width, bottom, top, s, running, agent, end_padding=0):
     items = activity()
     blocks = _blocks(items, running)
     pad = 14 * s
@@ -1161,12 +1219,12 @@ def _draw_conversation(bounds, x, width, bottom, top, s, running, agent):
     gaps = [(24 * s if block['type'] == 'user' and index else 12 * s) for index, block in enumerate(blocks)]
     total = pad * 2 + sum(heights) + sum(gaps[1:]) + (36 * s if running else 0)
     view = top - bottom
-    limit = max(0.0, total - view)
+    limit = max(0.0, total + end_padding - view)
     if STATE['scroll'] > 0 and total > STATE['content_h'] > 0:
         STATE['scroll'] += total - STATE['content_h']  # Stay on what the user is reading.
     STATE['content_h'] = total
     STATE['scroll'] = max(0.0, min(limit, STATE['scroll']))
-    y = (top if total <= view else bottom - STATE['scroll'] + total) - pad
+    y = (top if not limit else bottom - STATE['scroll'] + total + end_padding) - pad
     for index, block in enumerate(blocks):
         if index:
             y -= gaps[index]
@@ -1175,11 +1233,11 @@ def _draw_conversation(bounds, x, width, bottom, top, s, running, agent):
         y -= heights[index]
     if running:
         _draw_working(x, y - 12 * s, s, agent)
-    if limit:
+    if limit and view > 36 * s:
         track = view - 12 * s
-        thumb = max(24 * s, track * view / total)
+        thumb = max(24 * s, track * view / (total + end_padding))
         thumb_y = bottom + 6 * s + (track - thumb) * (STATE['scroll'] / limit)
-        bar_x = x + width + 10 * s
+        bar_x = min(x + width + 10 * s, bounds['conv'][2] - 7 * s)
         # Thicker and brighter under the mouse and while held, so it reads as something to grab.
         held = bool(STATE['scroll_drag'])
         active = held or STATE['hover'] == 'scrollbar'
@@ -1333,6 +1391,7 @@ def header_buttons(items, room, gap, more_width):
 def _draw_header(bounds, rw, rh, height, s, running, online):
     pad = 16 * s
     y = rh - height
+    _lines([(pad, y), (rw - pad, y)], _alpha(BORDER, .55), s)
     mid = y + height / 2
     from . import ai_workspace
     brand_x = pad
@@ -1431,7 +1490,8 @@ def _chip(bounds, key, x, y, label, s, max_width):
         return 0  # A chip cut down to "A…" says nothing; leave it out.
     width = _measure(text, 11.5 * s) + 34 * s
     hover = _click(bounds, key, (x, y, width, height))
-    _box(x, y, width, height, 13 * s, SURFACE_HI if hover else _alpha(SURFACE, 0.0), BORDER, max(1.0, s))
+    if hover:
+        _box(x, y, width, height, 6 * s, SURFACE_HI)
     color = TEXT if hover else MUTED
     _text(text, x + 11 * s, _baseline(y + height, height, 11.5 * s), 11.5 * s, color)
     cx, cy = x + width - 14 * s, y + height / 2
@@ -1575,9 +1635,17 @@ def _use_followup(scene, index):
     return True
 
 
-def _draw_followups(bounds, scene, x, width, y, s, measure_only=False):
+def _draw_followups(bounds, scene, x, width, y, s, measure_only=False, compact=False):
     if not _suggestion_visible(scene):
         return 0
+    if compact:
+        if not measure_only:
+            label = tr('Suggested next steps')
+            button = (x, y + 2 * s, min(width, _measure(label, 11 * s) + 26 * s), 26 * s)
+            hot = _click(bounds, 'followup_menu', button)
+            _box(*button, 8 * s, SURFACE_HI if hot else SURFACE, BORDER)
+            hud._draw_text_centered(label, *button, size=11 * s, color=TEXT)
+        return 30 * s
     # Stack on narrow sidebars, line up as three cards in the horizontal dock.
     columns = 3 if width >= 600 * s else 1
     gap, row_height, heading = 6 * s, 27 * s, 21 * s
@@ -1592,7 +1660,9 @@ def _draw_followups(bounds, scene, x, width, y, s, measure_only=False):
         rect = (bx, by, card_width, row_height)
         hot = _click(bounds, f'followup:{index}', rect)
         recommended = index == 0
-        _box(*rect, 7 * s, SURFACE_HI if hot else SURFACE, ACCENT if recommended else BORDER)
+        fill = (0.14, 0.18, 0.23, 1.0) if recommended else SURFACE
+        edge = (0.27, 0.39, 0.49, 1.0) if recommended else BORDER
+        _box(*rect, 9 * s, SURFACE_HI if hot else fill, edge)
         tag = tr('Recommended · Tab') if recommended else ''
         text_x = bx + 9 * s
         if tag:
@@ -1607,29 +1677,78 @@ def _composer_color():
     return (color[0], color[1], color[2], 1.0)
 
 
-def _draw_composer_options(bounds, scene, width, scale, agent):
-    """The options band sits directly above the native prompt, outside the transcript."""
-    height = 32 * scale
-    _box(0, 0, width, height, 0, _composer_color())
-    x, y = 8 * scale, 3 * scale
-    button = (x, y, 26 * scale, 26 * scale)
-    hover = _click(bounds, 'attach', button)
-    _box(*button, 8 * scale, SURFACE_HI if hover else SURFACE, BORDER)
-    hud._draw_text_centered('+', *button, size=15 * scale, color=TEXT)
-    x += 32 * scale
-    camera = (x, y, 26 * scale, 26 * scale)
-    hover = _click(bounds, 'capture_viewport', camera)
-    _box(*camera, 8 * scale, SURFACE_HI if hover else SURFACE, BORDER)
-    _box(x + 6 * scale, y + 8 * scale, 14 * scale, 10 * scale, 2 * scale, SURFACE, TEXT)
-    _box(x + 9 * scale, y + 17 * scale, 7 * scale, 3 * scale, scale, TEXT)
-    hud._draw_circle(x + 13 * scale, y + 13 * scale, 2.4 * scale, TEXT)
-    x += 32 * scale
+def _chat_lane(width, scale):
+    lane = min(CHAT_WIDTH * scale, width - 2 * CHAT_INSET * scale)
+    return (width - lane) / 2, lane
+
+
+def _draw_composer_options(bounds, scene, left, width, s, agent, running, floating=False):
+    y = (20 if floating else 8) * s
+    right = left + width
+    icon_size = 26 * s
+    plus = (left, y, icon_size, icon_size)
+    camera = (left + icon_size + 2 * s, y, icon_size, icon_size)
+    for action, rect in (('attach', plus), ('capture_viewport', camera)):
+        hot = _click(bounds, action, rect)
+        _box(*rect, 8 * s, SURFACE_HI if hot else (0.19, 0.21, 0.25, 1.0))
+    center_x = plus[0] + icon_size / 2
+    center_y = y + icon_size / 2
+    _lines([(center_x - 4 * s, center_y), (center_x + 4 * s, center_y)], TEXT, 1.5 * s)
+    _lines([(center_x, center_y - 4 * s), (center_x, center_y + 4 * s)], TEXT, 1.5 * s)
+    x = camera[0]
+    _box(x + 6 * s, y + 8 * s, 14 * s, 10 * s, 2 * s, _alpha(COMPOSER_PANEL, 0), TEXT)
+    _box(x + 9 * s, y + 17 * s, 7 * s, 3 * s, s, TEXT)
+    hud._draw_circle(x + 13 * s, y + 13 * s, 2.4 * s, TEXT)
+
+    x = camera[0] + icon_size + 10 * s
+    _lines([(x - 5 * s, y + 5 * s), (x - 5 * s, y + 21 * s)], BORDER, s)
+    if floating:
+        send_box = (right - 66 * s, y, 66 * s, icon_size)
+        from . import bridge_ui
+        has_draft = bool(scene.blendrelay_codex_prompt.strip() or bridge_ui.reference_images(scene))
+        hot = _click(bounds, 'composer_send', send_box) if running or has_draft else False
+        color = SURFACE_HI if running or not has_draft else (0.51, 0.79, 1.0, 1.0)
+        _box(*send_box, 8 * s, _alpha(color, 1 if hot or running else .88))
+        action = tr('Stop') if running else tr('Send')
+        ink = TEXT if running else BG if has_draft else MUTED
+        bx, by, bw, bh = send_box
+        hud._draw_text_centered(action, bx, by, bw - 12 * s, bh, size=11.5 * s, color=ink)
+        tip = bx + bw - 14 * s
+        if running:
+            _box(tip - 3 * s, center_y - 3 * s, 6 * s, 6 * s, 1.2 * s, ink)
+        else:
+            _lines([(tip - 3 * s, center_y), (tip, center_y + 3 * s), (tip + 3 * s, center_y)], ink, 1.4 * s)
+            _lines([(tip, center_y + 3 * s), (tip, center_y - 4 * s)], ink, 1.4 * s)
+        right -= 72 * s
+
     label = _rewrite_label(scene)
-    rewrite_width = _measure(label, 11 * scale) + 19 * scale
-    rewrite_box = (width - rewrite_width - 8 * scale, y, rewrite_width, 26 * scale)
-    hover = _click(bounds, 'rewrite', rewrite_box)
-    _box(*rewrite_box, 8 * scale, SURFACE_HI if hover else SURFACE, BORDER)
-    hud._draw_text_centered(label, *rewrite_box, size=11 * scale, color=ACCENT)
+    original = _rewrite_original(scene)
+    busy = STATE['rewrite_job'] is not None
+    can_rewrite = (bool(scene.blendrelay_codex_prompt.strip()) or original is not None) and not running and not busy
+    rewrite_box = (right - icon_size, y, icon_size, icon_size)
+    hot = _click(bounds, 'rewrite', rewrite_box)
+    _box(*rewrite_box, 8 * s, SURFACE_HI if hot and can_rewrite else SURFACE)
+    ink = ACCENT if can_rewrite else MUTED if busy else FAINT
+    cx = rewrite_box[0] + icon_size / 2
+    if busy:
+        phase = time.monotonic() * 6
+        for index in range(3):
+            alpha = .55 + .45 * math.sin(phase - index)
+            hud._draw_circle(cx + (index - 1) * 4 * s, center_y, 1.1 * s, _alpha(ink, alpha))
+    elif original is not None:
+        shape = [(-4, 2), (2, 2), (4, 0), (4, -2), (2, -4), (-1, -4)]
+        _lines([(cx + px * s, center_y + py * s) for px, py in shape], ink, 1.4 * s)
+        _lines([(cx - s, center_y + 5 * s), (cx - 4 * s, center_y + 2 * s),
+                (cx - s, center_y - s)], ink, 1.4 * s)
+    else:
+        for dx, dy, radius in ((-1, -1, 5), (4, 4, 2.6)):
+            px, py = cx + dx * s, center_y + dy * s
+            points = [(0, radius), (1.1, 1.1), (radius, 0), (1.1, -1.1), (0, -radius),
+                      (-1.1, -1.1), (-radius, 0), (-1.1, 1.1), (0, radius)]
+            _lines([(px + ax * s, py + ay * s) for ax, ay in points], ink, 1.3 * s)
+    if hot:
+        bounds['rewrite_hint'] = label
+
     model_path, model = _model_chip(scene, scene.blendrelay_agent_backend)
     STATE['payload']['agent'] = 'scene.blendrelay_agent_backend'
     STATE['payload']['model'] = model_path
@@ -1639,28 +1758,37 @@ def _draw_composer_options(bounds, scene, width, scale, agent):
     if model_path:
         choices.append(('model', model))
     choices.append(('workflow', workflow))
-    for index, (key, label) in enumerate(choices):
-        available = (rewrite_box[0] - x - 6 * scale) / (len(choices) - index)
-        used = _chip(bounds, key, x, y, label, scale, available)
-        x += used + (6 * scale if used else 0)
-    return height
+    available = rewrite_box[0] - x - 6 * s
+    if available < sum(max(56 * s, _measure(label, 11.5 * s) + 34 * s) for _, label in choices):
+        if floating and available < 60 * s:
+            options = (x, y, icon_size, icon_size)
+            hot = _click(bounds, 'composer_options', options)
+            _box(*options, 8 * s, SURFACE_HI if hot else SURFACE)
+            for offset in (-4, 0, 4):
+                hud._draw_circle(x + (13 + offset) * s, center_y, 1.15 * s, TEXT)
+        else:
+            _chip(bounds, 'composer_options', x, y, tr('Chat options'), s, available)
+        return
+    for action, label in choices:
+        x += _chip(bounds, action, x, y, label, s, _measure(label, 11.5 * s) + 35 * s)
 
 
-def _draw_chat_attachments(bounds, scene, x, width, s, measure_only=False):
+def _draw_chat_attachments(bounds, scene, x, width, s, measure_only=False, start=None, compact=False):
     """Show attachment previews only when the draft has images."""
     from . import bridge_ui
     refs = bridge_ui.reference_images(scene)
     if not refs:
         return 0
-    y = 40 * s
-    height = 64 * s
+    y = start if start is not None else (COMPOSER_TOOLBAR_HEIGHT + 5) * s
+    tile = (32 if compact else 52) * s
+    height = tile + 10 * s
     if measure_only:
         return y + height
 
     # Attached images: thumbnails that open large, each with a remove button.
-    tile, gap = 52 * s, 8 * s
-    cx, cy = x + 12 * s, y + 6 * s
-    fit = max(1, int((width - 24 * s + gap) // (tile + gap)))
+    gap = 8 * s
+    cx, cy = x, y + 5 * s
+    fit = max(1, int((width + gap) // (tile + gap)))
     shown = refs if len(refs) <= fit else refs[:fit]
     for index, _path in enumerate(shown):
         more = len(refs) - fit if (len(refs) > fit and index == fit - 1) else 0
@@ -1747,6 +1875,9 @@ def draw_editor():
             rw = other.x - region.x
     bounds = {'click': {}, 'clip': set()}
     key = region.as_pointer()
+    floating = STATE['native_area'] == context.area.as_pointer()
+    if floating:
+        STATE['native_rect'] = None
 
     _box(0, 0, region.width, rh, 0, BG)  # Cover the node editor's grid.
     if rw < MIN_WIDTH * s or rh < 220 * s:
@@ -1774,35 +1905,67 @@ def draw_editor():
     online = bool(bridge_ui.STATE.get('connection') and bridge_ui.STATE.get('online'))
     backend = getattr(scene, 'blendrelay_agent_backend', 'CODEX')
     agent = bridge_ui.agent_display_name(backend)
-    pad = 16 * s
     header_h = 44 * s
-    width = min(760 * s, rw - 2 * pad)
-    x = (rw - width) / 2
+    x, width = _chat_lane(rw, s)
 
-    # The conversation is drawn first; the header and composer bands then cover any overflow.
-    composer_top = _draw_chat_attachments(bounds, scene, x, width, s,
-                                  measure_only=True)
-    preview_y = max(32 * s, composer_top) + 6 * s
-    preview_h = _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y, measure_only=True)
+    # The transcript extends to the bottom of the editor. End padding lets the
+    # newest reply clear the floating draft without limiting the scroll viewport.
+    panel_bottom = 10 * s if floating else 0
+    compact = floating and rh < 335 * s
+    input_height = (28 if rh < 255 * s else 42 if compact else 86) * s
+    input_bottom = 56 * s
+    field_top = input_bottom + input_height if floating else COMPOSER_TOOLBAR_HEIGHT * s
+    attachment_y = field_top + 2 * s if floating else None
+    attachment_top = _draw_chat_attachments(bounds, scene, x, width, s, True, start=attachment_y, compact=compact)
+    draft_top = max(field_top, attachment_top) + 8 * s
+    preview_y = draft_top + 6 * s
+    preview_h = 0 if floating else _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y, measure_only=True)
     suggestions_y = preview_y + preview_h
-    suggestions_h = _draw_followups(bounds, scene, x, width, suggestions_y, s, measure_only=True)
-    conv_bottom, conv_top = suggestions_y + suggestions_h + 8 * s, rh - header_h
+    suggestions_h = _draw_followups(bounds, scene, x, width, suggestions_y, s, measure_only=True, compact=compact)
+    covered_top = suggestions_y + suggestions_h + 4 * s
+    conv_top = rh - header_h
+    conv_bottom = 0 if floating else min(covered_top, conv_top - 12 * s)
+    end_padding = covered_top if floating else 0
     bounds['conv'] = (0, conv_bottom, rw, conv_top - conv_bottom)
     if activity() or running:
-        _draw_conversation(bounds, x, width, conv_bottom, conv_top, s, running, agent)
+        _draw_conversation(bounds, x, width, conv_bottom, conv_top, s, running, agent, end_padding)
     else:
-        _draw_welcome(bounds, x, width, conv_bottom, conv_top, s, agent)
+        _draw_welcome(bounds, x, width, min(covered_top, conv_top - 12 * s), conv_top, s, agent)
     _box(0, conv_top, region.width, header_h, 0, BG)
-    _box(0, 0, region.width, conv_bottom, 0, _composer_color())
-    _lines([(0, conv_bottom), (region.width, conv_bottom)], BORDER, 1.0)
+
+    if floating:
+        card = (x - 8 * s, panel_bottom, width + 16 * s, draft_top - panel_bottom)
+        bounds['composer_card'] = card
+        if preview_h or suggestions_h:
+            bounds['composer_supplement'] = (x - 8 * s, preview_y - 4 * s, width + 16 * s, covered_top - preview_y + 4 * s)
+            _box(*bounds['composer_supplement'], 10 * s, BG)
+        _box(card[0] - 1 * s, card[1] - 3 * s, card[2] + 2 * s, card[3], 16 * s, (0, 0, 0, .30))
+        _box(*card, 15 * s, COMPOSER_PANEL, BORDER)
+        _lines([(x, 52 * s), (x + width, 52 * s)], _alpha(BORDER, .7), s)
+        field = (x + 3 * s, input_bottom, width - 6 * s, input_height)
+        STATE['native_rect'] = (region.x + field[0], region.y + field[1], field[2], field[3])
+        draft = scene.blendrelay_codex_prompt
+        editor = STATE['native']
+        if not draft and not editor.marked() and not editor.current():
+            hint = STATE['followups'][0] if _suggestion_visible(scene) else tr('Type your message…')
+            _text(_fit(hint, field[2], 15 * s), field[0], field_top - 21 * s, 15 * s, FAINT)
+    else:
+        _box(0, 0, region.width, conv_bottom, 0, BG)
+        _box(x - 8 * s, -8 * s, width + 16 * s, conv_bottom + 8 * s, 10 * s, _composer_color(), BORDER)
 
     _draw_header(bounds, rw, rh, header_h, s, running, online)
-    _draw_composer_options(bounds, scene, rw, s, agent)
-    _draw_chat_attachments(bounds, scene, x, width, s)
-    _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y)
-    _draw_followups(bounds, scene, x, width, suggestions_y, s)
+    _draw_composer_options(bounds, scene, x, width, s, agent, running, floating=floating)
+    _draw_chat_attachments(bounds, scene, x, width, s, start=attachment_y, compact=compact)
+    if preview_h:
+        _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y)
+    _draw_followups(bounds, scene, x, width, suggestions_y, s, compact=compact)
 
-    above = conv_bottom + 2 * s
+    above = min(covered_top + 2 * s, conv_top - 28 * s)
+    if hint := bounds.get('rewrite_hint'):
+        hint_width = _measure(hint, 11 * s) + 18 * s
+        hint_x = x + width - hint_width
+        _box(hint_x, above, hint_width, 24 * s, 8 * s, SURFACE_HI, BORDER)
+        hud._draw_text_centered(hint, hint_x, above, hint_width, 24 * s, size=11 * s, color=TEXT)
     if STATE['scroll'] > 30 * s:
         label = tr('Jump to latest')
         pill_w = _measure(label, 11 * s) + 26 * s
@@ -1863,14 +2026,25 @@ _original_node_header = None
 def _send_bounds(region):
     scale = _ui_scale()
     height = min(20 * scale, region.height - 4 * scale)
-    width = 54 * scale
-    return (region.width - width - 8 * scale, (region.height - height) / 2, width, height)
+    width = 64 * scale
+    right = region.width - 8 * scale
+    if region.type == 'HEADER':
+        x, lane = _chat_lane(region.width, scale)
+        right = x + lane
+    return (right - width, (region.height - height) / 2, width, height)
 
 
 def draw_prompt_field(layout, context, *, attachment=False):
-    row = layout.row(align=True)
+    scale = _ui_scale()
     left, _, _, _ = _send_bounds(context.region)
-    row.ui_units_x = max(4, (left - 12 * _ui_scale()) / (20 * _ui_scale()))
+    inset = 8 * scale
+    if not attachment:
+        inset, _ = _chat_lane(context.region.width, scale)
+        spacer = layout.row()
+        spacer.ui_units_x = max(0.05, (inset - 8 * scale) / (20 * scale))
+        spacer.label(text='')
+    row = layout.row(align=True)
+    row.ui_units_x = max(4, (left - inset - 8 * scale) / (20 * scale))
     if attachment:
         row.operator('blendrelay.browse_reference_image', text='', icon='ADD')
         row.menu('BLENDRELAY_MT_capture', text='', icon='IMAGE_DATA')
@@ -1897,10 +2071,14 @@ def _draw_header_send():
 def draw_send_button(region):
     rect = _send_bounds(region)
     running = _running()
-    color = BAD if running else ACCENT
-    _box(*rect, 5 * _ui_scale(), _alpha(color, .85), color)
+    from . import bridge_ui
+    scene = bpy.context.scene
+    has_draft = bool(scene.blendrelay_codex_prompt.strip() or bridge_ui.reference_images(scene))
+    color = SURFACE_HI if running else ACCENT if has_draft else SURFACE
+    label_color = TEXT if running else BG if has_draft else FAINT
+    _box(*rect, 5 * _ui_scale(), color)
     hud._draw_text_centered(tr('Stop' if running else 'Send'), *rect,
-                            size=11 * _ui_scale(), color=WHITE if running else BG)
+                            size=11 * _ui_scale(), color=label_color)
 
 
 def _redraw_dock(window):
@@ -2046,10 +2224,35 @@ def _send_after_native_edit(window, scene, stop):
 
 def _activate(context, area, region, key):
     name, _, argument = key.partition(':')
+    editor = STATE['native']
+    if editor and name in {'agent', 'model', 'workflow', 'composer_options', 'followup_menu',
+                           'capture_viewport', 'dock_grip', 'more', 'history'}:
+        editor.sync(context.scene)
+        STATE['native_menu'] = True
+        editor.set_visible(False)
     payload = STATE['payload'].get(key)
     if name == 'followup':
         _use_followup(context.scene, int(argument))
+    elif name == 'followup_menu':
+        def draw(menu, _context):
+            for index, suggestion in enumerate(STATE['followups']):
+                label = tr('Recommended · Tab') + '  ' + suggestion if index == 0 else suggestion
+                menu.layout.operator(BR_OT_UseFollowup.bl_idname, text=label).index = index
+        with context.temp_override(area=area, region=region):
+            context.window_manager.popup_menu(draw)
+    elif name == 'composer_send':
+        editor = STATE['native']
+        if editor and STATE['native_scene'] == context.scene:
+            if editor.marked() and not _running():
+                return
+            editor.sync(context.scene)
+        _send_after_native_edit(context.window, context.scene, _running())
     elif name == 'rewrite':
+        editor = STATE['native']
+        if editor and STATE['native_scene'] == context.scene:
+            if editor.marked():
+                return
+            editor.sync(context.scene)
         window, scene = context.window, context.scene
         def request():
             if window.scene == scene:
@@ -2062,6 +2265,17 @@ def _activate(context, area, region, key):
     elif name == 'attach':
         with context.temp_override(area=area, region=region):
             bpy.ops.blendrelay.browse_reference_image('INVOKE_DEFAULT')
+    elif name == 'composer_options':
+        def draw(menu, _context):
+            scene = context.scene
+            layout = menu.layout
+            layout.prop(scene, 'blendrelay_agent_backend', text=tr('AI agent'))
+            model_path, _ = _model_chip(scene, scene.blendrelay_agent_backend)
+            if model_path:
+                layout.prop(scene, model_path.removeprefix('scene.'), text=tr('Model'))
+            layout.prop(scene, 'blendrelay_task_mode', text=tr('Workflow'))
+        with context.temp_override(area=area, region=region):
+            context.window_manager.popup_menu(draw)
     elif name in ('agent', 'model', 'workflow'):
         if payload:
             with context.temp_override(area=area, region=region):
@@ -2165,6 +2379,19 @@ def _message_copy_menu(context, area, region, message):
         context.window_manager.popup_menu(draw)
 
 
+class BR_OT_UseFollowup(bpy.types.Operator):
+    bl_idname = 'blendrelay.use_followup'
+    bl_label = 'Use suggested next step'
+    bl_options = {'INTERNAL'}
+
+    index: bpy.props.IntProperty(min=0, options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        if self.index < len(STATE['followups']) and _use_followup(context.scene, self.index):
+            return {'FINISHED'}
+        return {'CANCELLED'}
+
+
 class BR_OT_UseChatImage(bpy.types.Operator):
     bl_idname = 'blendrelay.use_chat_image'
     bl_label = 'Add image to draft'
@@ -2227,6 +2454,8 @@ def _lightbox_event(context, event, area, region, bounds, inside):
 def handle_event(context, event, area, region, rx, ry):
     bounds = STATE['bounds'].get(region.as_pointer(), {})
     s = _ui_scale()
+    if STATE['native_menu']:
+        STATE['native_menu'] = False
 
     def inside(rect):
         return bool(rect) and rect[0] <= rx <= rect[0] + rect[2] and rect[1] <= ry <= rect[1] + rect[3]
@@ -2257,7 +2486,8 @@ def handle_event(context, event, area, region, rx, ry):
         bridge_ui.request_clipboard_image(context)
         return {'RUNNING_MODAL'}
 
-    over_conversation = inside(bounds.get('conv'))
+    covered = inside(bounds.get('composer_card')) or inside(bounds.get('composer_supplement'))
+    over_conversation = inside(bounds.get('conv')) and not covered
     hit = next((key for key, rect in bounds.get('click', {}).items()
                 if inside(rect) and (key not in bounds.get('clip', ()) or over_conversation)), None)
     message = _message_under_pointer(bounds, rx, ry) if over_conversation else None
@@ -2346,7 +2576,7 @@ def handle_event(context, event, area, region, rx, ry):
         # would take the release as a choice and change the setting by accident.
         pressed, STATE['pressed'] = STATE.get('pressed'), None
         began_on_button = False
-        if hit in {'rewrite', 'capture_viewport'}:
+        if hit in {'rewrite', 'capture_viewport', 'composer_send'}:
             left, bottom, width, height = bounds['click'][hit]
             px, py = event.mouse_prev_press_x - region.x, event.mouse_prev_press_y - region.y
             began_on_button = left <= px <= left + width and bottom <= py <= bottom + height
@@ -2487,9 +2717,9 @@ class BLENDRELAY_MT_header_more(bpy.types.Menu):
 def register():
     bpy.utils.register_class(BlendRelayAITree)
     panels = _panel_classes()
-    for cls in (*panels, BR_OT_CopyFeedback, BR_OT_UseChatImage, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more):
+    for cls in (*panels, BR_OT_CopyFeedback, BR_OT_UseFollowup, BR_OT_UseChatImage, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more):
         bpy.utils.register_class(cls)
-    _classes[:] = [BR_OT_CopyFeedback, BR_OT_UseChatImage, BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
+    _classes[:] = [BR_OT_CopyFeedback, BR_OT_UseFollowup, BR_OT_UseChatImage, BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
                    *reversed(panels), BlendRelayAITree]
     if STATE['handler'] is None:
         STATE['handler'] = bpy.types.SpaceNodeEditor.draw_handler_add(draw_editor, (), 'WINDOW', 'POST_PIXEL')
@@ -2500,6 +2730,7 @@ def register():
 
 
 def unregister():
+    _close_native_composer()
     _unregister_chat_header()
     _save_chat()
     _chat.update(key=None)  # Read the scene's chat again when the add-on comes back.
