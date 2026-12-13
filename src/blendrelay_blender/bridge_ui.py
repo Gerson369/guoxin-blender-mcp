@@ -1422,6 +1422,9 @@ def check_agent():
             tell('The file was opened again as this task finished, so the changes it made since the file '
                  'was last saved are gone. No check or checkpoint was made.', 'status')
         tell('', 'end')
+        if own_scene and not reopened and STATE.get('agent_backend') == 'CODEX':
+            from . import ai_editor
+            ai_editor.schedule_followups(bpy.context.scene, message)
         print(f"\n[BlendRelay] {agent_name} task finished successfully (code 0).", flush=True)
         if recovered:
             print(f"[BlendRelay] The agent recovered from {recovered} failed Blender "
@@ -1880,39 +1883,66 @@ def _viewport_attachment_folder(scene):
     return general.workspace_root(scene.blendrelay_runtime_dir, scene) / 'viewport_attachments'
 
 
+def viewport_for_attachment(context):
+    area = context.area
+    if not area or area.type != 'VIEW_3D':
+        area = max((item for item in context.screen.areas if item.type == 'VIEW_3D'),
+                   key=lambda item: item.width * item.height, default=None) if context.screen else None
+    region = next((r for r in area.regions if r.type == 'WINDOW'), None) if area else None
+    return area, region
+
+
+def capture_viewport_attachment(context, area, region, bounds=None):
+    path = _viewport_attachment_folder(context.scene) / (
+        time.strftime('viewport-%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8] + '.png')
+    source = path.with_suffix('.capture.png') if bounds else path
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with context.temp_override(area=area, region=region):
+            result = bpy.ops.screen.screenshot_area(
+                'EXEC_DEFAULT', filepath=str(source), hide_props_region=False, check_existing=False)
+        if 'FINISHED' not in result or not source.is_file() or not source.stat().st_size:
+            raise RuntimeError('Blender did not write the screenshot')
+        if bounds:
+            import imbuf
+            image = imbuf.load(str(source))
+            try:
+                x0, y0, x1, y1 = bounds
+                sx, sy = image.size[0] / area.width, image.size[1] / area.height
+                low = (max(0, round((x0 - area.x) * sx)), max(0, round((y0 - area.y) * sy)))
+                high = (min(image.size[0] - 1, round((x1 - area.x) * sx)),
+                        min(image.size[1] - 1, round((y1 - area.y) * sy)))
+                image.crop(low, high)
+                imbuf.write(image, filepath=str(path))
+            finally:
+                image.free()
+        added, _ = add_reference_images(context, [path])
+        if not added:
+            raise RuntimeError('The screenshot was not added to the draft')
+    except (OSError, RuntimeError, ValueError) as error:
+        print('[BlendRelay] Screenshot:', error, flush=True)
+        return False
+    finally:
+        if bounds:
+            source.unlink(missing_ok=True)
+    from . import ai_editor
+    ai_editor._flash(tr('Viewport screenshot attached'))
+    return True
+
+
 class BR_OT_AttachViewportScreenshot(bpy.types.Operator):
     bl_idname = 'blendrelay.attach_viewport_screenshot'
     bl_label = 'Attach viewport screenshot'
     bl_description = 'Capture the current 3D viewport and attach it to the draft'
 
     def execute(self, context):
-        screen = context.screen
-        area = context.area
-        if not area or area.type != 'VIEW_3D':
-            area = max((item for item in screen.areas if item.type == 'VIEW_3D'),
-                       key=lambda item: item.width * item.height, default=None) if screen else None
-        region = next((r for r in area.regions if r.type == 'WINDOW'), None) if area else None
+        area, region = viewport_for_attachment(context)
         if not region:
             self.report({'WARNING'}, tr('Open a 3D viewport to attach a screenshot.'))
             return {'CANCELLED'}
-        path = _viewport_attachment_folder(context.scene) / (
-            time.strftime('viewport-%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8] + '.png')
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with context.temp_override(area=area, region=region):
-                result = bpy.ops.screen.screenshot_area(
-                    'EXEC_DEFAULT', filepath=str(path), hide_props_region=False, check_existing=False)
-            if 'FINISHED' not in result or not path.is_file() or not path.stat().st_size:
-                raise RuntimeError('Blender did not write the screenshot')
-            added, _ = add_reference_images(context, [path])
-            if not added:
-                raise RuntimeError('The screenshot was not added to the draft')
-        except (OSError, RuntimeError) as error:
+        if not capture_viewport_attachment(context, area, region):
             self.report({'WARNING'}, tr('Could not attach the viewport screenshot.'))
-            print('[BlendRelay] Screenshot:', error, flush=True)
             return {'CANCELLED'}
-        from . import ai_editor
-        ai_editor._flash(tr('Viewport screenshot attached'))
         return {'FINISHED'}
 
 
@@ -2622,6 +2652,8 @@ class BR_PT_Main(bpy.types.Panel):
                 pass
 
 
+from . import viewport_capture
+
 CLASSES = (
     *target_region.CLASSES,
     BR_OT_NewConversation,
@@ -2648,6 +2680,8 @@ CLASSES = (
     BR_OT_BrowseReferenceImage,
     BR_OT_PasteReferenceImage,
     BR_OT_AttachViewportScreenshot,
+    viewport_capture.BR_OT_CaptureViewportRegion,
+    viewport_capture.BLENDRELAY_MT_capture,
     BR_OT_ClearReferenceImage,
     BR_OT_RemoveReferenceImage,
     *( [BR_FH_ImageDrop] if BR_FH_ImageDrop else [] ),
@@ -2665,7 +2699,7 @@ def register():
     bpy.types.Scene.blendrelay_task_mode = EnumProperty(name='Workflow', items=[('AUTO','Auto','Detect the Blender workflow from mode, selection and request'),('EDIT','Focused Change','Targeted changes to current data'),('BUILD','Full Creation','Create a complete Blender result'),('ANIMATION','Animation','Animation, actions, timing and motion'),('RIGGING','Rigging','Armatures, skinning, constraints and poses'),('SHADING','Shading','Materials, textures and UV work'),('NODES','Nodes','Geometry Nodes, shader nodes or compositor graphs'),('SIMULATION','Simulation','Physics, particles, hair and cached effects'),('RENDERING','Rendering','Cameras, lighting, worlds and output'),('DATA','Data Management','Datablocks, collections, linking and cleanup')],default='AUTO')
     bpy.types.Scene.blendrelay_verification = EnumProperty(name='Verification',items=[('AUTO','Auto','Geometry checks and relevant visuals when Auto-Verify is enabled'),('GEOMETRY','Geometry','Geometry checks without final images'),('VISUAL','Geometry + Visual','Geometry checks and targeted visual verification')],default='AUTO')
     bpy.types.Scene.blendrelay_runtime_dir = StringProperty(name='Runtime', subtype='DIR_PATH', default=default_root())
-    bpy.types.Scene.blendrelay_codex_prompt = StringProperty(name='Prompt', default='')
+    bpy.types.Scene.blendrelay_codex_prompt = StringProperty(name='Prompt', default='', options={'TEXTEDIT_UPDATE'})
     bpy.types.Scene.blendrelay_auto_verify = BoolProperty(
         name='Auto-verify & fix',
         description='After editing, automatically take a viewport render, verify against prompt, and execute fixes',

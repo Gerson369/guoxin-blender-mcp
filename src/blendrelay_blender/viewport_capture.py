@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Native menu and interactive screen-space selection for viewport attachments."""
+
+import bpy
+from .localization import tr
+
+
+class BLENDRELAY_MT_capture(bpy.types.Menu):
+    bl_idname = 'BLENDRELAY_MT_capture'
+    bl_label = 'Attach viewport screenshot'
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator('blendrelay.attach_viewport_screenshot', text=tr('Entire viewport'), icon='IMAGE_DATA')
+        layout.operator('blendrelay.capture_viewport_region', text=tr('Select screenshot region'), icon='SELECT_SET')
+
+
+class BR_OT_CaptureViewportRegion(bpy.types.Operator):
+    bl_idname = 'blendrelay.capture_viewport_region'
+    bl_label = 'Select screenshot region'
+    bl_options = {'INTERNAL'}
+
+    def invoke(self, context, event):
+        from . import bridge_ui
+        self.area, self.region = bridge_ui.viewport_for_attachment(context)
+        if self.region is None:
+            self.report({'WARNING'}, tr('Open a 3D viewport to attach a screenshot.'))
+            return {'CANCELLED'}
+        self.window, self.screen, self.scene = context.window, context.screen, context.scene
+        self.start = self.end = None
+        self.handler = bpy.types.SpaceView3D.draw_handler_add(self.draw_selection, (), 'WINDOW', 'POST_PIXEL')
+        self.window.cursor_modal_set('CROSSHAIR')
+        self.area.tag_redraw()
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def draw_selection(self):
+        from . import viewport_hud as hud
+        if bpy.context.region != self.region:
+            return
+        hud._draw_text(tr('Drag to capture · Esc to cancel'), 16, self.region.height - 32, size=14)
+        if self.start is None or self.end is None:
+            return
+        x0, x1 = sorted((self.start[0], self.end[0]))
+        y0, y1 = sorted((self.start[1], self.end[1]))
+        if x1 > x0 and y1 > y0:
+            hud._draw_rounded_box(x0 - self.region.x, y0 - self.region.y, x1 - x0, y1 - y0, 0,
+                                  fill_color=(.10, .55, 1.0, .22), border_color=(.25, .75, 1.0, 1.0))
+
+    def cancel(self, context):
+        if getattr(self, 'handler', None) is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(self.handler, 'WINDOW')
+            self.handler = None
+        self.window.cursor_modal_restore()
+        if self.window.screen == self.screen and self.area in self.screen.areas.values():
+            self.area.tag_redraw()
+
+    def modal(self, context, event):
+        if context.window.screen != self.screen or context.scene != self.scene or event.type in {'ESC', 'RIGHTMOUSE'}:
+            self.cancel(context)
+            return {'CANCELLED'}
+        r = self.region
+        x, y = event.mouse_x, event.mouse_y
+        inside = r.x <= x < r.x + r.width and r.y <= y < r.y + r.height
+        point = (min(max(x, r.x), r.x + r.width - 1), min(max(y, r.y), r.y + r.height - 1))
+        if event.type == 'LEFTMOUSE' and event.value == 'PRESS' and inside:
+            self.start = self.end = point
+        if self.start and event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'LEFTMOUSE'}:
+            self.end = point
+            self.area.tag_redraw()
+        if self.start and event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
+            if min(abs(point[0] - self.start[0]), abs(point[1] - self.start[1])) < 4:
+                self.start = self.end = None
+                return {'RUNNING_MODAL'}
+            x0, x1 = sorted((self.start[0], point[0]))
+            y0, y1 = sorted((self.start[1], point[1]))
+            window, screen, scene, area, region = self.window, self.screen, self.scene, self.area, self.region
+            self.cancel(context)
+
+            def capture():
+                from . import ai_editor, bridge_ui
+                if window.screen == screen and window.scene == scene and area in screen.areas.values():
+                    with bpy.context.temp_override(window=window, area=area, region=region):
+                        if not bridge_ui.capture_viewport_attachment(bpy.context, area, region, (x0, y0, x1, y1)):
+                            ai_editor._flash(tr('Could not attach the viewport screenshot.'))
+                return None
+
+            # Let the viewport redraw after removing the selection overlay.
+            bpy.app.timers.register(capture, first_interval=.15)
+            return {'FINISHED'}
+        return {'RUNNING_MODAL'}

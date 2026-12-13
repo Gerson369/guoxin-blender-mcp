@@ -35,6 +35,8 @@ STATE = {
     'rewrite_job': None,
     'rewrite_originals': {},
     'rewrite_scroll': 0,
+    'followup_job': None,
+    'followups': (),
     'pressed': None,     # the control the mouse button went down on
     'scroll': 0.0,       # pixels scrolled up from the newest message
     'scroll_drag': None, # {'region', 'grab'} while the conversation's scrollbar is held
@@ -120,6 +122,8 @@ def add_activity(text, kind='text', images=None, label='', ref='', current=None)
             _items.append(dict(kind='user', text=text, images=paths))
             _turn.update(start=now, usage='', open=True, checkpoint='')
             STATE['scroll'] = 0.0
+            STATE['followup_job'] = None
+            STATE['followups'] = ()
         elif kind == 'checkpoint':
             if _turn['open']:
                 _turn['checkpoint'] = text
@@ -350,6 +354,8 @@ def _show_chat(key, folder, data):
     STATE['expanded'].clear()
     STATE['payload'].clear()
     STATE['lightbox'] = None
+    STATE['followup_job'] = None
+    STATE['followups'] = ()
     tag_redraw()
 
 
@@ -615,6 +621,7 @@ def _tick():
         if scene is not None:
             _sync_chat(scene)
             _poll_rewrite(scene)
+            _poll_followups(scene)
         if found:
             hud.ensure_hud_modal()
             chat_images.load_pending()
@@ -1438,6 +1445,80 @@ def _draw_rewrite_preview(bounds, scene, x, width, room, scale, y, measure_only=
     return height
 
 
+def schedule_followups(scene, reply):
+    """Request three draft suggestions for the completed Codex turn."""
+    from . import bridge_ui, prompt_rewrite
+    items = activity()
+    request = next((item['text'] for item in reversed(items) if item['kind'] == 'user'), '')
+    executable = setup_check.find_executable(scene.blendrelay_codex_path.strip() or bridge_ui.default_codex_path())
+    if not request or not reply or not executable or not STATE['handler']:
+        return
+    replies = queue.SimpleQueue()
+    STATE['followup_job'] = (scene, _chat['key'], replies)
+
+    def work():
+        try:
+            replies.put(prompt_rewrite.suggest_next(executable, request, reply))
+        except Exception:
+            replies.put(())
+
+    threading.Thread(target=work, name='blendrelay-next-steps', daemon=True).start()
+
+
+def _poll_followups(scene):
+    job = STATE['followup_job']
+    if job is None:
+        return
+    owner, chat_key, replies = job
+    try:
+        suggestions = replies.get_nowait()
+    except queue.Empty:
+        return
+    STATE['followup_job'] = None
+    if owner == scene and chat_key == _chat['key']:
+        STATE['followups'] = suggestions
+        tag_redraw()
+
+
+def _suggestion_visible(scene):
+    return bool(STATE['followups'] and not scene.blendrelay_codex_prompt.strip() and not _running())
+
+
+def _use_followup(scene, index):
+    if not _suggestion_visible(scene):
+        return False
+    scene.blendrelay_codex_prompt = STATE['followups'][index]
+    tag_redraw()
+    return True
+
+
+def _draw_followups(bounds, scene, x, width, y, s, measure_only=False):
+    if not _suggestion_visible(scene):
+        return 0
+    # Stack on narrow sidebars, line up as three cards in the horizontal dock.
+    columns = 3 if width >= 600 * s else 1
+    gap, row_height, heading = 6 * s, 27 * s, 21 * s
+    card_width = (width - (columns - 1) * gap) / columns
+    height = heading + (3 // columns) * (row_height + gap)
+    if measure_only:
+        return height
+    _text(tr('Suggested next steps'), x + 3 * s, y + height - 13 * s, 11 * s, MUTED)
+    for index, draft in enumerate(STATE['followups']):
+        bx = x + index % columns * (card_width + gap)
+        by = y + height - heading - (index // columns + 1) * (row_height + gap)
+        rect = (bx, by, card_width, row_height)
+        hot = _click(bounds, f'followup:{index}', rect)
+        recommended = index == 0
+        _box(*rect, 7 * s, SURFACE_HI if hot else SURFACE, ACCENT if recommended else BORDER)
+        tag = tr('Recommended · Tab') if recommended else ''
+        text_x = bx + 9 * s
+        if tag:
+            _text(tag, text_x, by + 9 * s, 10.5 * s, ACCENT)
+            text_x += _measure(tag, 10.5 * s) + 9 * s
+        _text(_fit(draft, bx + card_width - text_x - 8 * s, 11 * s), text_x, by + 9 * s, 11 * s, MUTED)
+    return height
+
+
 def _draw_composer_options(bounds, scene, width, scale, agent):
     """The options band sits directly above the native prompt, outside the transcript."""
     height = 32 * scale
@@ -1615,19 +1696,23 @@ def draw_editor():
                                   measure_only=True)
     preview_y = max(32 * s, composer_top) + 6 * s
     preview_h = _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y, measure_only=True)
-    conv_bottom, conv_top = preview_y + preview_h + 4 * s, rh - header_h
+    suggestions_y = preview_y + preview_h
+    suggestions_h = _draw_followups(bounds, scene, x, width, suggestions_y, s, measure_only=True)
+    conv_bottom, conv_top = suggestions_y + suggestions_h + 8 * s, rh - header_h
     bounds['conv'] = (0, conv_bottom, rw, conv_top - conv_bottom)
     if activity() or running:
         _draw_conversation(bounds, x, width, conv_bottom, conv_top, s, running, agent)
     else:
         _draw_welcome(bounds, x, width, conv_bottom, conv_top, s, agent)
     _box(0, conv_top, region.width, header_h, 0, BG)
-    _box(0, 0, region.width, conv_bottom, 0, BG)
+    _box(0, 0, region.width, conv_bottom, 0, (0.137, 0.145, 0.160, 1.0))
+    _lines([(0, conv_bottom), (region.width, conv_bottom)], BORDER, 1.0)
 
     _draw_header(bounds, rw, rh, header_h, s, running, online)
     _draw_composer_options(bounds, scene, rw, s, agent)
     _draw_chat_attachments(bounds, scene, x, width, s)
     _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y)
+    _draw_followups(bounds, scene, x, width, suggestions_y, s)
 
     above = conv_bottom + 2 * s
     if STATE['scroll'] > 30 * s:
@@ -1700,8 +1785,11 @@ def draw_prompt_field(layout, context, *, attachment=False):
     row.ui_units_x = max(4, (left - 12 * _ui_scale()) / (20 * _ui_scale()))
     if attachment:
         row.operator('blendrelay.browse_reference_image', text='', icon='ADD')
-        row.operator('blendrelay.attach_viewport_screenshot', text='', icon='IMAGE_DATA')
-    row.prop(context.scene, 'blendrelay_codex_prompt', text='', placeholder=tr('Type your message…'))
+        row.menu('BLENDRELAY_MT_capture', text='', icon='IMAGE_DATA')
+    placeholder = tr('Type your message…')
+    if not attachment and _suggestion_visible(context.scene):
+        placeholder = STATE['followups'][0]
+    row.prop(context.scene, 'blendrelay_codex_prompt', text='', placeholder=placeholder)
 
 
 def _draw_chat_header(self, context):
@@ -1797,6 +1885,14 @@ def draw_dock_preview(context):
 def handle_header_event(context, event):
     # The text widget can consume the press to commit the draft. On release,
     # verify that the original press also landed on the visible send button.
+    # The native text field can consume Tab's press to leave edit mode; the
+    # release can then accept an empty field's suggestion.
+    if (event.type == 'TAB' and event.value in {'PRESS', 'RELEASE'}
+            and not (event.shift or event.ctrl or event.alt or event.oskey)):
+        for area in ai_areas(context.screen):
+            if (area.x <= event.mouse_x < area.x + area.width and area.y <= event.mouse_y < area.y + area.height
+                    and _use_followup(context.scene, 0)):
+                return True
     if event.type != 'LEFTMOUSE' or event.value != 'RELEASE':
         return False
     for area in context.screen.areas:
@@ -1863,7 +1959,9 @@ def _send_after_native_edit(window, scene, stop):
 def _activate(context, area, region, key):
     name, _, argument = key.partition(':')
     payload = STATE['payload'].get(key)
-    if name == 'rewrite':
+    if name == 'followup':
+        _use_followup(context.scene, int(argument))
+    elif name == 'rewrite':
         window, scene = context.window, context.scene
         def request():
             if window.scene == scene:
@@ -1872,7 +1970,7 @@ def _activate(context, area, region, key):
         bpy.app.timers.register(request, first_interval=0)
     elif name == 'capture_viewport':
         with context.temp_override(area=area, region=region):
-            bpy.ops.blendrelay.attach_viewport_screenshot()
+            bpy.ops.wm.call_menu('INVOKE_DEFAULT', name='BLENDRELAY_MT_capture')
     elif name == 'attach':
         with context.temp_override(area=area, region=region):
             bpy.ops.blendrelay.browse_reference_image('INVOKE_DEFAULT')
@@ -1952,7 +2050,32 @@ def _setup_action(context, area, region, action):
         _flash(tr('Checking…'))
 
 
-def _lightbox_event(context, event, area, bounds, inside):
+class BR_OT_UseChatImage(bpy.types.Operator):
+    bl_idname = 'blendrelay.use_chat_image'
+    bl_label = 'Add image to draft'
+    bl_options = {'INTERNAL'}
+
+    filepath: bpy.props.StringProperty(options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        from . import bridge_ui
+        _, attachments = bridge_ui.add_reference_images(context, [self.filepath])
+        return {'FINISHED'} if self.filepath in attachments else {'CANCELLED'}
+
+
+def _image_menu(context, area, region, path):
+    if not Path(path).is_file():
+        return
+
+    def draw(menu, _context):
+        menu.layout.operator(BR_OT_UseChatImage.bl_idname, text=tr('Add image to draft'),
+                             icon='IMAGE_DATA').filepath = path
+
+    with context.temp_override(area=area, region=region):
+        context.window_manager.popup_menu(draw)
+
+
+def _lightbox_event(context, event, area, region, bounds, inside):
     """Input while a picture is shown large: Esc or a click beside it closes, arrows browse."""
     box = STATE['lightbox']
     hit = next((key for key, rect in bounds.get('click', {}).items() if inside(rect)), None)
@@ -1961,6 +2084,9 @@ def _lightbox_event(context, event, area, bounds, inside):
         area.tag_redraw()
     if event.type == 'MOUSEMOVE':
         return {'PASS_THROUGH'}
+    if event.type == 'RIGHTMOUSE' and event.value == 'RELEASE' and inside(bounds.get('lightbox_image')):
+        _image_menu(context, area, region, box['paths'][box['index']])
+        return {'RUNNING_MODAL'}
     if event.value == 'PRESS' and event.type in ('ESC', 'RET', 'NUMPAD_ENTER', 'SPACE'):
         STATE['lightbox'] = None
     elif event.value == 'PRESS' and event.type in ('LEFT_ARROW', 'UP_ARROW', 'WHEELUPMOUSE', 'PAGE_UP',
@@ -1993,7 +2119,7 @@ def handle_event(context, event, area, region, rx, ry):
     box = STATE['lightbox']
     if box and box.get('region') == region.as_pointer():
         hud._prompt_pointer(context, False)
-        return _lightbox_event(context, event, area, bounds, inside)
+        return _lightbox_event(context, event, area, region, bounds, inside)
 
     # The conversation's scrollbar, while it is held.
     bar = bounds.get('scrollbar')
@@ -2019,6 +2145,11 @@ def handle_event(context, event, area, region, rx, ry):
     over_conversation = inside(bounds.get('conv'))
     hit = next((key for key, rect in bounds.get('click', {}).items()
                 if inside(rect) and (key not in bounds.get('clip', ()) or over_conversation)), None)
+    if event.type == 'RIGHTMOUSE' and event.value == 'RELEASE' and hit:
+        if hit.startswith('img:'):
+            paths, index = STATE['payload'][hit]
+            _image_menu(context, area, region, paths[index])
+            return {'RUNNING_MODAL'}
     over_bar = bool(bar) and not hit and over_conversation and inside(bar['rect'])
     if (hit or ('scrollbar' if over_bar else None)) != STATE['hover']:
         STATE['hover'] = hit or ('scrollbar' if over_bar else None)
@@ -2211,9 +2342,9 @@ class BLENDRELAY_MT_header_more(bpy.types.Menu):
 def register():
     bpy.utils.register_class(BlendRelayAITree)
     panels = _panel_classes()
-    for cls in (*panels, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more):
+    for cls in (*panels, BR_OT_UseChatImage, BLENDRELAY_OT_open_chat, BLENDRELAY_MT_chat_history, BLENDRELAY_MT_header_more):
         bpy.utils.register_class(cls)
-    _classes[:] = [BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
+    _classes[:] = [BR_OT_UseChatImage, BLENDRELAY_MT_header_more, BLENDRELAY_MT_chat_history, BLENDRELAY_OT_open_chat,
                    *reversed(panels), BlendRelayAITree]
     if STATE['handler'] is None:
         STATE['handler'] = bpy.types.SpaceNodeEditor.draw_handler_add(draw_editor, (), 'WINDOW', 'POST_PIXEL')
@@ -2241,6 +2372,8 @@ def unregister():
     STATE['dock_drag'] = None
     STATE['rewrite_job'] = None
     STATE['rewrite_originals'].clear()
+    STATE['followup_job'] = None
+    STATE['followups'] = ()
     chat_images.clear()
     for cls in _classes:
         try:

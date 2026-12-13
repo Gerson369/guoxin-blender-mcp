@@ -480,3 +480,13 @@ MESSAGES.update({
     "Could not attach the viewport screenshot.": "无法附加视口截图。",
     "Viewport screenshot attached": "已附加视口截图",
 })
+
+
+MESSAGES.update({
+    "Entire viewport": "整个视口",
+    "Select screenshot region": "手动框选",
+    "Drag to capture · Esc to cancel": "拖动框选截图 · Esc 取消",
+    "Add image to draft": "添加到聊天草稿",
+    "Suggested next steps": "下一步建议",
+    "Recommended · Tab": "推荐 · Tab",
+})
