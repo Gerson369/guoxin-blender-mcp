@@ -538,7 +538,7 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
 
 
 def draw_actions(layout, context, *, in_panel=False):
-    from . import asset_check, asset_selection
+    from . import asset_check, asset_selection, route_check
     root = asset_root(context.active_object)
     viewport = asset_viewport(context)
     isolate_label = tr('Restore Viewport' if viewport and viewport.spaces.active.local_view else 'Isolate Selection')
@@ -563,6 +563,7 @@ def draw_actions(layout, context, *, in_panel=False):
     repair.operator(asset_check.BR_OT_CheckGameAsset.bl_idname, icon='VIEWZOOM')
     repair.operator('blendrelay.ground_asset', icon='SNAP_FACE')
     repair.operator('blendrelay.repair_road_seam', icon='LINKED')
+    route_check.draw(repair, context)
     asset_check.draw_latest(repair, context)
 
     placement = layout.box()
