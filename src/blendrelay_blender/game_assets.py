@@ -538,10 +538,12 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
 
 
 def draw_actions(layout, context, *, in_panel=False):
-    from . import asset_check
+    from . import asset_check, asset_selection
     root = asset_root(context.active_object)
-    layout.operator(BR_OT_OrganizeGameAsset.bl_idname,
-                    text=tr('Select Whole Asset' if root else 'Organize as Game Asset'), icon='OUTLINER_OB_EMPTY')
+    layout.operator(asset_selection.BR_OT_SelectWholeAsset.bl_idname,
+                    text=tr(asset_selection.BR_OT_SelectWholeAsset.bl_label), icon='RESTRICT_SELECT_OFF')
+    if not root:
+        layout.operator(BR_OT_OrganizeGameAsset.bl_idname, icon='OUTLINER_OB_EMPTY')
     layout.operator(BR_OT_RecenterGameAsset.bl_idname, text=tr('Set Center Cursor'), icon='PIVOT_BOUNDBOX')
     if in_panel:
         layout.operator(BR_OT_RecenterGameAsset.bl_idname, text=tr('Set Center Cursors for All Models'),

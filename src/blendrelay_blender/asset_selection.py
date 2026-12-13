@@ -1,13 +1,110 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Promote plain viewport picks of an organized part to the asset root."""
+"""Select related parts explicitly and promote plain picks of organized parts."""
+
+import re
 
 import bpy
 from bpy_extras import view3d_utils
 
 from . import game_assets
+from .localization import tr
 
 
 _listeners = {}
+
+
+def selection_seed(context):
+    active = context.view_layer.objects.active
+    if context.area and context.area.type == 'OUTLINER':
+        selected = [item for item in getattr(context, 'selected_ids', ()) if isinstance(item, bpy.types.Object)]
+        return active if active in selected else next(iter(selected), None)
+    return active if active and active.select_get(view_layer=context.view_layer) else None
+
+
+# Preserve the run number. Blender adds the final .001 suffix per rail or post.
+FENCE_PART = re.compile(
+    r'^(.*?(?:木篱笆?|篱笆|围栏|栏杆|fence)[\s_.-]*\d+)'
+    r'[\s·_.-]*(?:横杆|立柱|木桩|桩|rails?|posts?)(?:\.\d{3,})?$',
+    re.IGNORECASE,
+)
+
+
+def fence_group(seed, selectable):
+    match = FENCE_PART.fullmatch(seed.name)
+    if not match:
+        return []
+    family = match[1].casefold()
+    candidates = dict.fromkeys(obj for collection in seed.users_collection for obj in collection.objects)
+    members = []
+    for obj in candidates:
+        if obj.type != 'MESH' or obj not in selectable:
+            continue
+        part = FENCE_PART.fullmatch(obj.name)
+        if part and part[1].casefold() == family:
+            members.append(obj)
+    # A lone match may already have its own root. Only expand a recognized run
+    # when it has at least one other physical piece.
+    if len(members) < 2:
+        return []
+    for obj in tuple(members):
+        if (root := game_assets.asset_root(obj)) in selectable and len(root.children_recursive) == 1:
+            members.append(root)
+    return list(dict.fromkeys(members))
+
+
+def whole_asset(context, seed, selectable):
+    root = game_assets.asset_root(seed)
+    if root:
+        children = root.children_recursive
+        if len(children) == 1 and children[0] in selectable and (fence := fence_group(children[0], selectable)):
+            return root, fence
+        return root, [obj for obj in (root, *children) if obj in selectable]
+
+    if fence := fence_group(seed, selectable):
+        return seed, fence
+
+    family, role = game_assets.part_name(seed.name)
+    if family and role and game_assets.eligible(seed) and not game_assets.OUTSIDE.search(seed.name):
+        plan = game_assets.infer(context, seed)
+        members = [part.object for part in plan.members if part.object in selectable]
+        return seed, members
+    return seed, [seed]
+
+
+class BR_OT_SelectWholeAsset(bpy.types.Operator):
+    bl_idname = 'blendrelay.select_whole_asset'
+    bl_label = 'Select Whole Asset in One Click'
+    bl_description = 'Select the whole asset from one part while preserving the scene hierarchy'
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and selection_seed(context) is not None
+
+    def execute(self, context):
+        view = context.view_layer
+        seed = selection_seed(context)
+        selectable = set(context.selectable_objects)
+        active, members = whole_asset(context, seed, selectable)
+        if seed not in selectable or len(members) < 2:
+            self.report({'INFO'}, tr('No whole asset could be identified. Selection kept.'))
+            return {'CANCELLED'}
+        for obj in context.selected_objects:
+            obj.select_set(False, view_layer=view)
+        for obj in members:
+            obj.select_set(True, view_layer=view)
+        view.objects.active = active if active in members else seed
+        self.report({'INFO'}, tr('Selected {count} asset objects', count=len(members)))
+        return {'FINISHED'}
+
+
+def _draw_outliner_selection(self, context):
+    if BR_OT_SelectWholeAsset.poll(context):
+        self.layout.operator(BR_OT_SelectWholeAsset.bl_idname,
+                             text=tr(BR_OT_SelectWholeAsset.bl_label), icon='RESTRICT_SELECT_OFF')
+
+
+OUTLINER_MENUS = ('OUTLINER_MT_object', 'OUTLINER_MT_context_menu')
 
 
 def viewport_region(screen, x, y):
@@ -144,7 +241,10 @@ def reset_listeners(*_):
 def register():
     bpy.types.Scene.blendrelay_select_whole_asset = bpy.props.BoolProperty(
         name='Click to select whole asset', default=True)
+    bpy.utils.register_class(BR_OT_SelectWholeAsset)
     bpy.utils.register_class(BR_OT_AssetSelectionListener)
+    for name in OUTLINER_MENUS:
+        getattr(bpy.types, name).append(_draw_outliner_selection)
     bpy.app.handlers.load_post.append(reset_listeners)
     if not bpy.app.background:
         bpy.app.timers.register(ensure_listeners, first_interval=.3, persistent=True)
@@ -155,5 +255,8 @@ def unregister():
         bpy.app.timers.unregister(ensure_listeners)
     bpy.app.handlers.load_post.remove(reset_listeners)
     reset_listeners()
+    for name in OUTLINER_MENUS:
+        getattr(bpy.types, name).remove(_draw_outliner_selection)
     bpy.utils.unregister_class(BR_OT_AssetSelectionListener)
+    bpy.utils.unregister_class(BR_OT_SelectWholeAsset)
     del bpy.types.Scene.blendrelay_select_whole_asset
