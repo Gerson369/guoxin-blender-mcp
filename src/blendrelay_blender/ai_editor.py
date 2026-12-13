@@ -48,7 +48,7 @@ STATE = {
     'rewrite_originals': {},
     'text_selection': None,
     'followup_job': None,
-    'followups': (),
+    'followups': None,
     'pressed': None,     # the control the mouse button went down on
     'scroll': 0.0,       # pixels scrolled up from the newest message
     'scroll_drag': None, # {'region', 'grab'} while the conversation's scrollbar is held
@@ -135,7 +135,7 @@ def add_activity(text, kind='text', images=None, label='', ref='', current=None)
             _turn.update(start=now, usage='', open=True, checkpoint='')
             STATE['scroll'] = 0.0
             STATE['followup_job'] = None
-            STATE['followups'] = ()
+            STATE['followups'] = None
         elif kind == 'checkpoint':
             if _turn['open']:
                 _turn['checkpoint'] = text
@@ -369,7 +369,7 @@ def _show_chat(key, folder, data):
     STATE['lightbox'] = None
     STATE['text_selection'] = None
     STATE['followup_job'] = None
-    STATE['followups'] = ()
+    STATE['followups'] = None
     tag_redraw()
 
 
@@ -1631,6 +1631,16 @@ def _chip(bounds, key, x, y, label, s, max_width):
     return width
 
 
+def draft_updated(scene, _context):
+    """A cleared draft starts a new edit, including when the same text is retyped."""
+    if scene.blendrelay_codex_prompt.strip():
+        return
+    STATE['rewrite_originals'].pop(scene.as_pointer(), None)
+    job = STATE['rewrite_job']
+    if job and job['scene'] == scene:
+        STATE['rewrite_job'] = None
+
+
 def _rewrite_original(scene):
     entry = STATE['rewrite_originals'].get(scene.as_pointer())
     return entry[1] if entry and entry[0] == scene else None
@@ -1727,8 +1737,12 @@ def _poll_rewrite(scene):
     tag_redraw()
 
 
+def _followup_scope(scene):
+    return scene, bpy.data.filepath, _chat['key']
+
+
 def schedule_followups(scene, reply):
-    """Request three draft suggestions for the completed Codex turn."""
+    """Request three suggested actions for the completed Codex turn."""
     from . import bridge_ui, prompt_rewrite
     items = activity()
     request = next((item['text'] for item in reversed(items) if item['kind'] == 'user'), '')
@@ -1736,7 +1750,7 @@ def schedule_followups(scene, reply):
     if not request or not reply or not executable or not STATE['handler']:
         return
     replies = queue.SimpleQueue()
-    STATE['followup_job'] = (scene, _chat['key'], replies)
+    STATE['followup_job'] = (_followup_scope(scene), replies)
 
     def work():
         try:
@@ -1751,33 +1765,53 @@ def _poll_followups(scene):
     job = STATE['followup_job']
     if job is None:
         return
-    owner, chat_key, replies = job
+    scope, replies = job
     try:
         suggestions = replies.get_nowait()
     except queue.Empty:
         return
     STATE['followup_job'] = None
-    if owner == scene and chat_key == _chat['key']:
-        STATE['followups'] = suggestions
+    if scope == _followup_scope(scene):
+        STATE['followups'] = (scope, suggestions)
         tag_redraw()
 
 
-def _suggestion_visible(scene):
-    return bool(STATE['followups'] and not scene.blendrelay_codex_prompt.strip() and not _running())
+def _visible_followups(scene):
+    batch = STATE['followups']
+    if batch and batch[0] == _followup_scope(scene) and not scene.blendrelay_codex_prompt.strip() and not _running():
+        return batch[1]
+    return ()
 
 
 def _use_followup(scene, index):
-    if not _suggestion_visible(scene):
+    suggestions = _visible_followups(scene)
+    if not 0 <= index < len(suggestions):
         return False
-    scene.blendrelay_codex_prompt = STATE['followups'][index]
+    scene.blendrelay_codex_prompt = suggestions[index]
     tag_redraw()
     return True
 
 
+def _send_followup(context, suggestion):
+    scene = context.scene
+    if STATE['native_scene'] == scene and (editor := STATE['native']):
+        if editor.marked():
+            return {'CANCELLED'}
+        editor.sync(scene)
+    if not suggestion or suggestion not in _visible_followups(scene):
+        return {'CANCELLED'}
+    scene.blendrelay_codex_prompt = suggestion
+    result = _send(context)
+    tag_redraw()
+    return result
+
+
 def _draw_followups(bounds, scene, x, width, y, s, room, measure_only=False):
-    if not _suggestion_visible(scene):
+    suggestions = _visible_followups(scene)
+    if not suggestions:
         return 0
-    suggestions = STATE['followups']
+    if not measure_only:
+        bounds['followup_choices'] = suggestions
     columns = len(suggestions) if width >= 600 * s else 1
     gap, heading, padding = 6 * s, 21 * s, 9 * s
     font_size, line_height = 11.5 * s, 16 * s
@@ -1801,7 +1835,8 @@ def _draw_followups(bounds, scene, x, width, y, s, room, measure_only=False):
     if measure_only:
         return height
 
-    _text(tr('Suggested next steps'), x + 3 * s, y + height - 13 * s, 11 * s, MUTED)
+    heading_label = _fit(tr('Suggested next steps · Click to run'), width - 6 * s, 11 * s)
+    _text(heading_label, x + 3 * s, y + height - 13 * s, 11 * s, MUTED)
     top = y + height - heading
     for index, card in enumerate(lines):
         row, col = divmod(index, columns)
@@ -1815,7 +1850,7 @@ def _draw_followups(bounds, scene, x, width, y, s, room, measure_only=False):
         _box(*rect, 9 * s, SURFACE_HI if hot else fill, edge)
         baseline = _baseline(card_top - padding, line_height, font_size)
         if recommended:
-            _text(tr('Recommended · Tab'), bx + padding, baseline, 10.5 * s, ACCENT)
+            _text(tr('Recommended · Tab to draft'), bx + padding, baseline, 10.5 * s, ACCENT)
             baseline -= line_height
         for line in card:
             _text(line, bx + padding, baseline, font_size, TEXT)
@@ -2109,7 +2144,8 @@ def draw_editor():
     bounds['composer_field'] = field
     if native_host:
         STATE['native_rect'] = (geometry, (region.x + field[0], region.y + field[1], field[2], field[3]))
-    placeholder = (STATE['followups'][0] if _suggestion_visible(scene) else
+    followups = _visible_followups(scene)
+    placeholder = (followups[0] if followups else
                    tr('Write a follow-up…' if running else 'Describe what you want to see…'))
     if native_host and STATE['native_visible']:
         editor = STATE['native']
@@ -2300,8 +2336,8 @@ def draw_prompt_field(layout, context, *, attachment=False):
         row.menu('BLENDRELAY_MT_chat_attachments', text='', icon='ADD')
         row.menu('BLENDRELAY_MT_capture', text='', icon='IMAGE_DATA')
     placeholder = tr('Write a follow-up…' if not attachment and _running() else 'Type your message…')
-    if not attachment and _suggestion_visible(context.scene):
-        placeholder = STATE['followups'][0]
+    if not attachment and (followups := _visible_followups(context.scene)):
+        placeholder = followups[0]
     row.prop(context.scene, 'blendrelay_codex_prompt', text='', placeholder=placeholder)
 
 
@@ -2490,23 +2526,27 @@ def _activate(context, area, region, key):
         STATE['native_menu'] = True
         _set_native_visible(False)
     payload = STATE['payload'].get(key)
-    if name == 'followup':
-        _use_followup(context.scene, int(argument))
-    elif name == 'followup_menu':
-        def draw(menu, _context):
-            scale = _ui_scale()
-            menu.layout.ui_units_x = 24
-            for index, suggestion in enumerate(STATE['followups']):
-                if index:
-                    menu.layout.separator()
-                else:
-                    menu.layout.label(text=tr('Recommended · Tab'))
-                for line in _wrap(suggestion, 360 * scale, 13 * scale):
-                    menu.layout.label(text=line)
-                menu.layout.operator(BR_OT_UseFollowup.bl_idname, text=tr('Use in draft'),
-                                     icon='IMPORT').index = index
-        with context.temp_override(area=area, region=region):
-            context.window_manager.popup_menu(draw)
+    if name in {'followup', 'followup_menu'}:
+        choices = _chat_bounds(context, area, region).get('followup_choices', ())
+        if name == 'followup':
+            index = int(argument)
+            if 0 <= index < len(choices):
+                _send_followup(context, choices[index])
+        else:
+            def draw(menu, _context):
+                scale = _ui_scale()
+                menu.layout.ui_units_x = 24
+                for index, suggestion in enumerate(choices):
+                    if index:
+                        menu.layout.separator()
+                    else:
+                        menu.layout.label(text=tr('Recommended · Tab to draft'))
+                    for line in _wrap(suggestion, 360 * scale, 13 * scale):
+                        menu.layout.label(text=line)
+                    menu.layout.operator(BR_OT_UseFollowup.bl_idname, text=tr('Run this suggestion'),
+                                         icon='PLAY').suggestion = suggestion
+            with context.temp_override(area=area, region=region):
+                context.window_manager.popup_menu(draw)
     elif name == 'composer_stop':
         _send_after_native_edit(context.window, context.scene, True)
     elif name == 'cancel_followup':
@@ -2670,15 +2710,13 @@ def _draft_copy_menu(context, area, region):
 
 class BR_OT_UseFollowup(bpy.types.Operator):
     bl_idname = 'blendrelay.use_followup'
-    bl_label = 'Use suggested next step'
+    bl_label = 'Run this suggestion'
     bl_options = {'INTERNAL'}
 
-    index: bpy.props.IntProperty(min=0, options={'SKIP_SAVE'})
+    suggestion: bpy.props.StringProperty(options={'SKIP_SAVE'})
 
     def execute(self, context):
-        if self.index < len(STATE['followups']) and _use_followup(context.scene, self.index):
-            return {'FINISHED'}
-        return {'CANCELLED'}
+        return _send_followup(context, self.suggestion)
 
 
 class BR_OT_UseChatImage(bpy.types.Operator):
@@ -3050,7 +3088,7 @@ def unregister():
     STATE['rewrite_originals'].clear()
     STATE['queued_followup'] = None
     STATE['followup_job'] = None
-    STATE['followups'] = ()
+    STATE['followups'] = None
     chat_images.clear()
     for cls in _classes:
         try:

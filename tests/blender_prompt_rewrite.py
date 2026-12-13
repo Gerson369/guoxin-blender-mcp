@@ -31,7 +31,7 @@ def verify(folder):
     other_reference.write_bytes(reference.read_bytes())
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.context.preferences.filepaths.temporary_directory = str(folder)
-    bpy.types.Scene.blendrelay_codex_prompt = bpy.props.StringProperty()
+    bpy.types.Scene.blendrelay_codex_prompt = bpy.props.StringProperty(update=ai_editor.draft_updated)
     bpy.types.Scene.blendrelay_codex_path = bpy.props.StringProperty()
     bpy.types.Scene.blendrelay_only_selected = bpy.props.BoolProperty()
     bpy.types.Scene.blendrelay_reference_image = bpy.props.StringProperty()
@@ -76,6 +76,24 @@ def verify(folder):
         ai_editor._request_rewrite(context)
         assert scene.blendrelay_codex_prompt == DRAFT and ai_editor._rewrite_original(scene) is None
 
+        for cleared in ('', '  \n'):
+            ai_editor._request_rewrite(context)
+            wait_for_result()
+            ai_editor._poll_rewrite(scene)
+            assert ai_editor._rewrite_original(scene) == DRAFT
+            scene.blendrelay_codex_prompt = cleared
+            assert ai_editor._rewrite_original(scene) is None
+            assert ai_editor._rewrite_label(scene) == ai_editor.tr('Optimize prompt')
+            scene.blendrelay_codex_prompt = DRAFT
+            assert ai_editor._rewrite_original(scene) is None
+
+        ai_editor._request_rewrite(context)
+        wait_for_result()
+        scene.blendrelay_codex_prompt = ''
+        scene.blendrelay_codex_prompt = DRAFT
+        ai_editor._poll_rewrite(scene)
+        assert scene.blendrelay_codex_prompt == DRAFT and ai_editor._rewrite_original(scene) is None
+
         ai_editor._request_rewrite(context)
         wait_for_result()
         bridge_ui.set_reference_images(scene, (other_reference,))
@@ -95,7 +113,7 @@ def verify(folder):
         assert scene.blendrelay_codex_prompt == DRAFT and ai_editor._rewrite_original(scene) is None
 
     assert focus.matrix_world == original_matrix and len(ai_editor.activity()) == expected_turns
-    print('PASS context-aware draft, preview and restore, stale chat/image/scope rejection, no scene task')
+    print('PASS draft optimization, restore, clearing, stale chat/image/scope rejection, no scene task')
 
 
 if __name__ == '__main__':

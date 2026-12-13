@@ -2927,7 +2927,9 @@ def register():
     bpy.types.Scene.blendrelay_task_mode = EnumProperty(name='Workflow', items=[('AUTO','Auto','Detect the Blender workflow from mode, selection and request'),('EDIT','Focused Change','Targeted changes to current data'),('BUILD','Full Creation','Create a complete Blender result'),('ANIMATION','Animation','Animation, actions, timing and motion'),('RIGGING','Rigging','Armatures, skinning, constraints and poses'),('SHADING','Shading','Materials, textures and UV work'),('NODES','Nodes','Geometry Nodes, shader nodes or compositor graphs'),('SIMULATION','Simulation','Physics, particles, hair and cached effects'),('RENDERING','Rendering','Cameras, lighting, worlds and output'),('DATA','Data Management','Datablocks, collections, linking and cleanup')],default='AUTO')
     bpy.types.Scene.blendrelay_verification = EnumProperty(name='Verification',items=[('AUTO','Auto','Geometry checks and relevant visuals when Auto-Verify is enabled'),('GEOMETRY','Geometry','Geometry checks without final images'),('VISUAL','Geometry + Visual','Geometry checks and targeted visual verification')],default='AUTO')
     bpy.types.Scene.blendrelay_runtime_dir = StringProperty(name='Runtime', subtype='DIR_PATH', default=default_root())
-    bpy.types.Scene.blendrelay_codex_prompt = StringProperty(name='Prompt', default='', options={'TEXTEDIT_UPDATE'})
+    bpy.types.Scene.blendrelay_codex_prompt = StringProperty(
+        name='Prompt', default='', options={'TEXTEDIT_UPDATE'}, update=ai_editor.draft_updated,
+    )
     bpy.types.Scene.blendrelay_auto_verify = BoolProperty(
         name='Auto-verify & fix',
         description='After editing, automatically take a viewport render, verify against prompt, and execute fixes',

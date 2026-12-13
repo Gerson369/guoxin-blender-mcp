@@ -490,8 +490,9 @@ MESSAGES.update({
     "Drag to capture · Esc to cancel": "拖动框选截图 · Esc 取消",
     "Add image to draft": "添加到聊天草稿",
     "Suggested next steps": "下一步建议",
-    "Recommended · Tab": "推荐 · Tab",
-    "Use in draft": "填入草稿",
+    "Suggested next steps · Click to run": "下一步建议 · 点击执行",
+    "Recommended · Tab to draft": "推荐 · Tab 填入草稿",
+    "Run this suggestion": "执行这条建议",
 })
 
 
