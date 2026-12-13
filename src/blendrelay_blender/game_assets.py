@@ -14,6 +14,7 @@ from .localization import tr
 
 ROOT_KEY = 'blendrelay_game_asset'
 MEMBERS_KEY = 'blendrelay_game_asset_members'
+GENERATED_MESH_KIND = 'blendrelay_generated_mesh_kind'
 # These modifiers operate on local geometry and commute with a translation of that geometry.
 RECENTER_MODIFIERS = frozenset({'BEVEL', 'SOLIDIFY'})
 ORIGIN_TOLERANCE = 1e-4
@@ -82,7 +83,11 @@ def part(obj):
 def eligible(obj):
     return (obj.type == 'MESH' and obj.parent is None and not obj.constraints
             and not obj.animation_data and obj.library is None and obj.override_library is None
-            and obj.data is not None and len(obj.data.vertices) > 0)
+            and obj.data is not None and len(obj.data.vertices) > 0 and not is_generated_helper(obj))
+
+
+def is_generated_helper(obj):
+    return obj.get(GENERATED_MESH_KIND) in ('COLLISION', 'LOD')
 
 
 def asset_root(obj):
@@ -471,7 +476,8 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
             self.report({'WARNING'}, tr('Select a model to set its center cursor.'))
             return {'CANCELLED'}
         objects = dict.fromkeys(asset_root(obj) or obj for obj in source
-                                if not self.all_models or obj.type == 'MESH' or obj.get(ROOT_KEY))
+                                if not is_generated_helper(obj)
+                                and (not self.all_models or obj.type == 'MESH' or obj.get(ROOT_KEY)))
         roots, processed = [], set()
         changed = centered = protected = skipped = 0
         converted = {}
@@ -483,7 +489,8 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
                         or abs(obj.matrix_world.to_3x3().determinant()) < 1e-12):
                     skipped += 1
                     continue
-                members = tuple(child for child in obj.children_recursive if child.type == 'MESH')
+                members = tuple(child for child in obj.children_recursive
+                                if child.type == 'MESH' and not is_generated_helper(child))
                 foundation = find_foundation(obj, members)
                 if not foundation:
                     skipped += 1
@@ -538,12 +545,13 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
 
 
 def draw_actions(layout, context, *, in_panel=False):
-    from . import asset_check, asset_selection, route_check
+    from . import asset_batch, asset_check, asset_selection, route_check
     root = asset_root(context.active_object)
     viewport = asset_viewport(context)
     isolate_label = tr('Restore Viewport' if viewport and viewport.spaces.active.local_view else 'Isolate Selection')
     layout.operator(asset_selection.BR_OT_SelectWholeAsset.bl_idname,
                     text=tr(asset_selection.BR_OT_SelectWholeAsset.bl_label), icon='RESTRICT_SELECT_OFF')
+    layout.operator('blendrelay.select_same_model', icon='LINKED')
     layout.operator('blendrelay.isolate_game_asset', text=isolate_label, icon='ZOOM_SELECTED')
     if not root:
         layout.operator(BR_OT_OrganizeGameAsset.bl_idname, icon='OUTLINER_OB_EMPTY')
@@ -570,11 +578,22 @@ def draw_actions(layout, context, *, in_panel=False):
     placement.label(text=tr('Placement and Replacement'))
     placement.operator('blendrelay.space_asset_evenly', icon='MOD_ARRAY')
     placement.operator('blendrelay.replace_game_props', icon='FILE_REFRESH')
+    placement.operator('blendrelay.batch_rename_assets', icon='SORTALPHA')
+
+    preparation = layout.box()
+    preparation.label(text=tr('Game Asset Preparation'))
+    preparation.operator('blendrelay.generate_collision', icon='MESH_CUBE')
+    preparation.operator('blendrelay.generate_lod', icon='MOD_DECIM')
+    preparation.operator('blendrelay.inspect_export_readiness', icon='VIEWZOOM')
+    asset_batch.draw_report(preparation, context)
 
     files = layout.box()
     files.label(text=tr('Save and Export'))
     files.operator('blendrelay.save_asset_test_copy', icon='FILE_BLEND')
+    files.operator('blendrelay.publish_blender_asset', icon='ASSET_MANAGER')
     files.operator('blendrelay.export_asset_godot', icon='EXPORT')
+    files.operator('blendrelay.update_asset_godot', icon='FILE_REFRESH')
+    files.operator('blendrelay.generate_asset_views', icon='RENDER_STILL')
 
 
 def draw_context_menu(self, context):

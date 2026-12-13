@@ -8,6 +8,8 @@ import re
 
 from mathutils import Vector
 
+from .game_assets import is_generated_helper
+
 
 _UP = Vector((0, 0, 1))
 _DOWN = -_UP
@@ -84,7 +86,7 @@ class _Probe:
             # Instances multiply real geometry, even when their source object
             # isn't itself linked as a view-layer base.
             visible = self.layer.objects.get(obj.name) != obj or obj.visible_get(**common)
-            if not visible or _DECORATION.search(name):
+            if not visible or is_generated_helper(obj) or _DECORATION.search(name):
                 kind = 'ignore'
             elif _WATER.search(name) and not _CROSSING.search(name):
                 kind = 'water'

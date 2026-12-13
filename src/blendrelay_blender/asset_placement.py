@@ -44,7 +44,7 @@ def placement_object(context, explicit_name=''):
 
 
 def meshes_under(obj):
-    return [item for item in (obj, *obj.children_recursive) if item.type == 'MESH' and item.data.vertices]
+    return [item for item in (obj, *obj.children_recursive) if item.type == 'MESH' and item.data.vertices and not assets.is_generated_helper(item)]
 
 
 def preview_bounds(depsgraph, objects):
@@ -383,7 +383,8 @@ def pick_ground(context, origin, direction, distance, excluded=()):
         hit, point, normal, _, obj, _ = context.scene.ray_cast(depsgraph, origin, direction, distance=distance)
         if not hit:
             return None
-        if obj not in excluded and normal.z > .35 and not asset_check.NON_SUPPORT.search(obj.name.replace('_', ' ')):
+        if (obj not in excluded and normal.z > .35 and not assets.is_generated_helper(obj)
+                and not asset_check.NON_SUPPORT.search(obj.name.replace('_', ' '))):
             return point
         step = (point - origin).length + epsilon
         distance -= step

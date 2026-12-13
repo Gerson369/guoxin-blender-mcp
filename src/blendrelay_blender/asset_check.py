@@ -97,7 +97,7 @@ def supporting_meshes(obj, samples, depsgraph, metres_per_unit):
     for instance in depsgraph.object_instances:
         mesh = instance.object
         if (mesh.type != 'MESH' or mesh.original == obj
-                or NON_SUPPORT.search(mesh.name.replace('_', ' '))):
+                or assets.is_generated_helper(mesh.original) or NON_SUPPORT.search(mesh.name.replace('_', ' '))):
             continue
         matrix = instance.matrix_world.copy()
         corners = [matrix @ Vector(corner) for corner in mesh.bound_box]
@@ -155,7 +155,7 @@ def inspect(context, root):
     context.view_layer.update()
     scene = context.scene
     units = max(scene.unit_settings.scale_length, 1e-6) if scene.unit_settings.system != 'NONE' else 1.0
-    members = [obj for obj in root.children_recursive if obj.type == 'MESH']
+    members = [obj for obj in root.children_recursive if obj.type == 'MESH' and not assets.is_generated_helper(obj)]
     record = Report(root.name, parts=len(members))
     if not members:
         record.issues.append(Issue(root.name, tr('The asset has no mesh parts')))

@@ -74,7 +74,8 @@ class RoadPlan:
 
 
 def road_surface(obj):
-    if obj.type != 'MESH' or not obj.data.polygons or NOT_ROAD.search(obj.name):
+    if (obj.type != 'MESH' or not obj.data.polygons or NOT_ROAD.search(obj.name)
+            or game_assets.is_generated_helper(obj)):
         return False
     return bool(ROAD_NAME.search(obj.name))
 
