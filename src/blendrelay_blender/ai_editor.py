@@ -1303,7 +1303,7 @@ def _draw_header(bounds, rw, rh, height, s, running, online):
     if drag:
         label = tr(ai_workspace.DOCK_LABELS.get(drag['side'], 'Drag to a workspace edge'))
     elif STATE['hover'] == 'dock_grip':
-        label = tr('Drag to a workspace edge')
+        label = tr('Click to choose · Drag to dock')
     if dot_x + 10 * s < x:
         hud._draw_circle(dot_x, mid, 3.5 * s, dot)
         if dot_x + 12 * s + _measure(label, 11 * s) < x - 8 * s:
@@ -1447,6 +1447,13 @@ def _draw_composer_options(bounds, scene, width, scale, agent):
     hover = _click(bounds, 'attach', button)
     _box(*button, 8 * scale, SURFACE_HI if hover else SURFACE, BORDER)
     hud._draw_text_centered('+', *button, size=15 * scale, color=TEXT)
+    x += 32 * scale
+    camera = (x, y, 26 * scale, 26 * scale)
+    hover = _click(bounds, 'capture_viewport', camera)
+    _box(*camera, 8 * scale, SURFACE_HI if hover else SURFACE, BORDER)
+    _box(x + 6 * scale, y + 8 * scale, 14 * scale, 10 * scale, 2 * scale, SURFACE, TEXT)
+    _box(x + 9 * scale, y + 17 * scale, 7 * scale, 3 * scale, scale, TEXT)
+    hud._draw_circle(x + 13 * scale, y + 13 * scale, 2.4 * scale, TEXT)
     x += 32 * scale
     label = _rewrite_label(scene)
     rewrite_width = _measure(label, 11 * scale) + 19 * scale
@@ -1693,6 +1700,7 @@ def draw_prompt_field(layout, context, *, attachment=False):
     row.ui_units_x = max(4, (left - 12 * _ui_scale()) / (20 * _ui_scale()))
     if attachment:
         row.operator('blendrelay.browse_reference_image', text='', icon='ADD')
+        row.operator('blendrelay.attach_viewport_screenshot', text='', icon='IMAGE_DATA')
     row.prop(context.scene, 'blendrelay_codex_prompt', text='', placeholder=tr('Type your message…'))
 
 
@@ -1742,9 +1750,19 @@ def handle_dock_drag(context, event):
         return True
     if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
         STATE['dock_drag'] = None
-        side = ai_workspace.edge_at(window, event.mouse_x, event.mouse_y) if drag['moved'] else None
-        if side:
-            ai_workspace.queue_dock(window, side)
+        distance = abs(event.mouse_x - drag['start'][0]) + abs(event.mouse_y - drag['start'][1])
+        if drag['moved'] or distance >= 10:
+            side = ai_workspace.edge_at(window, event.mouse_x, event.mouse_y)
+            if side:
+                ai_workspace.queue_dock(window, side)
+        else:
+            areas = ai_workspace.dock_areas(window)
+            if areas:
+                chat = areas[1]
+                region = next((item for item in chat.regions if item.type == 'WINDOW'), None)
+                if region:
+                    with context.temp_override(area=chat, region=region):
+                        bpy.ops.wm.call_menu('INVOKE_DEFAULT', name=ai_workspace.BLENDRELAY_MT_dock_position.bl_idname)
         _redraw_dock(window)
         return True
     return False
@@ -1852,6 +1870,9 @@ def _activate(context, area, region, key):
                 with bpy.context.temp_override(window=window):
                     _request_rewrite(bpy.context)
         bpy.app.timers.register(request, first_interval=0)
+    elif name == 'capture_viewport':
+        with context.temp_override(area=area, region=region):
+            bpy.ops.blendrelay.attach_viewport_screenshot()
     elif name == 'attach':
         with context.temp_override(area=area, region=region):
             bpy.ops.blendrelay.browse_reference_image('INVOKE_DEFAULT')
@@ -2048,12 +2069,12 @@ def handle_event(context, event, area, region, rx, ry):
         # Controls act on release, like Blender's own buttons. A menu opened on press
         # would take the release as a choice and change the setting by accident.
         pressed, STATE['pressed'] = STATE.get('pressed'), None
-        began_rewrite = False
-        if hit == 'rewrite':
+        began_on_button = False
+        if hit in {'rewrite', 'capture_viewport'}:
             left, bottom, width, height = bounds['click'][hit]
             px, py = event.mouse_prev_press_x - region.x, event.mouse_prev_press_y - region.y
-            began_rewrite = left <= px <= left + width and bottom <= py <= bottom + height
-        if hit and (hit == pressed or began_rewrite):
+            began_on_button = left <= px <= left + width and bottom <= py <= bottom + height
+        if hit and (hit == pressed or began_on_button):
             _activate(context, area, region, hit)
         area.tag_redraw()
         return {'RUNNING_MODAL'}

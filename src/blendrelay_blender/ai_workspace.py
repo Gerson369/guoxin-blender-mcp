@@ -351,13 +351,46 @@ class BR_OT_OpenWorkspace(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class BR_OT_DockChat(bpy.types.Operator):
+    bl_idname = 'blendrelay.dock_chat'
+    bl_label = 'Dock chat'
+    bl_options = {'INTERNAL'}
+
+    side: bpy.props.EnumProperty(items=[(side, label, '') for side, label in DOCK_LABELS.items()])
+
+    def execute(self, context):
+        from . import ai_editor
+        if ai_editor._running():
+            self.report({'INFO'}, tr('Stop the task before moving the chat.'))
+            return {'CANCELLED'}
+        return {'FINISHED'} if queue_dock(context.window, self.side) else {'CANCELLED'}
+
+
+class BLENDRELAY_MT_dock_position(bpy.types.Menu):
+    bl_idname = 'BLENDRELAY_MT_dock_position'
+    bl_label = 'Dock chat'
+
+    def draw(self, context):
+        areas = dock_areas(context.window)
+        if not areas:
+            return
+        current = dock_side(*areas)
+        for side, icon in (('LEFT', 'TRIA_LEFT'), ('RIGHT', 'TRIA_RIGHT'),
+                           ('TOP', 'TRIA_UP'), ('BOTTOM', 'TRIA_DOWN')):
+            row = self.layout.row()
+            row.enabled = side != current
+            row.operator(BR_OT_DockChat.bl_idname, text=tr(DOCK_LABELS[side]),
+                         icon='CHECKMARK' if side == current else icon).side = side
+
+
 def _menu(self, context):
     self.layout.separator()
     self.layout.operator(BR_OT_OpenWorkspace.bl_idname, text='BlendRelay Workspace', icon='WORKSPACE')
 
 
 def register():
-    bpy.utils.register_class(BR_OT_OpenWorkspace)
+    for cls in (BR_OT_OpenWorkspace, BR_OT_DockChat, BLENDRELAY_MT_dock_position):
+        bpy.utils.register_class(cls)
     for name in ('TOPBAR_MT_workspace_menu',):
         menu = getattr(bpy.types, name, None)
         if menu:
@@ -383,7 +416,5 @@ def unregister():
                 menu.remove(_menu)
             except ValueError:
                 pass
-    try:
-        bpy.utils.unregister_class(BR_OT_OpenWorkspace)
-    except RuntimeError:
-        pass
+    for cls in (BLENDRELAY_MT_dock_position, BR_OT_DockChat, BR_OT_OpenWorkspace):
+        bpy.utils.unregister_class(cls)

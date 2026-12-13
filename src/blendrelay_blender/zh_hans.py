@@ -469,3 +469,14 @@ MESSAGES.update({
     "The draft changed. Your current text was kept.": "草稿已修改，保留当前内容。",
     "Could not optimize. Your draft was kept.": "优化失败，原稿已保留。",
 })
+
+
+MESSAGES.update({
+    "Dock chat": "聊天区位置",
+    "Click to choose · Drag to dock": "点击选位置 · 按住可拖动",
+    "Attach viewport screenshot": "截图并附加",
+    "Capture the current 3D viewport and attach it to the draft": "截取当前 3D 视口并附加到草稿",
+    "Open a 3D viewport to attach a screenshot.": "请先打开 3D 视口。",
+    "Could not attach the viewport screenshot.": "无法附加视口截图。",
+    "Viewport screenshot attached": "已附加视口截图",
+})

@@ -1870,6 +1870,52 @@ class BR_OT_AttachReferenceImage(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def _viewport_attachment_folder(scene):
+    if bpy.data.filepath:
+        scene_dir = Path(bpy.data.filepath).parent
+        for parent in (scene_dir, *scene_dir.parents):
+            codex_output = parent if parent.name == '_Codex_Output' else parent / '_Codex_Output'
+            if codex_output.is_dir():
+                return codex_output / 'Screenshots' / 'BlendRelay'
+    return general.workspace_root(scene.blendrelay_runtime_dir, scene) / 'viewport_attachments'
+
+
+class BR_OT_AttachViewportScreenshot(bpy.types.Operator):
+    bl_idname = 'blendrelay.attach_viewport_screenshot'
+    bl_label = 'Attach viewport screenshot'
+    bl_description = 'Capture the current 3D viewport and attach it to the draft'
+
+    def execute(self, context):
+        screen = context.screen
+        area = context.area
+        if not area or area.type != 'VIEW_3D':
+            area = max((item for item in screen.areas if item.type == 'VIEW_3D'),
+                       key=lambda item: item.width * item.height, default=None) if screen else None
+        region = next((r for r in area.regions if r.type == 'WINDOW'), None) if area else None
+        if not region:
+            self.report({'WARNING'}, tr('Open a 3D viewport to attach a screenshot.'))
+            return {'CANCELLED'}
+        path = _viewport_attachment_folder(context.scene) / (
+            time.strftime('viewport-%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8] + '.png')
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with context.temp_override(area=area, region=region):
+                result = bpy.ops.screen.screenshot_area(
+                    'EXEC_DEFAULT', filepath=str(path), hide_props_region=False, check_existing=False)
+            if 'FINISHED' not in result or not path.is_file() or not path.stat().st_size:
+                raise RuntimeError('Blender did not write the screenshot')
+            added, _ = add_reference_images(context, [path])
+            if not added:
+                raise RuntimeError('The screenshot was not added to the draft')
+        except (OSError, RuntimeError) as error:
+            self.report({'WARNING'}, tr('Could not attach the viewport screenshot.'))
+            print('[BlendRelay] Screenshot:', error, flush=True)
+            return {'CANCELLED'}
+        from . import ai_editor
+        ai_editor._flash(tr('Viewport screenshot attached'))
+        return {'FINISHED'}
+
+
 class BR_OT_PasteReferenceImage(bpy.types.Operator):
     bl_idname = 'blendrelay.paste_reference_image'
     bl_label = 'Paste Image'
@@ -2601,6 +2647,7 @@ CLASSES = (
     BR_OT_AttachReferenceImage,
     BR_OT_BrowseReferenceImage,
     BR_OT_PasteReferenceImage,
+    BR_OT_AttachViewportScreenshot,
     BR_OT_ClearReferenceImage,
     BR_OT_RemoveReferenceImage,
     *( [BR_FH_ImageDrop] if BR_FH_ImageDrop else [] ),
