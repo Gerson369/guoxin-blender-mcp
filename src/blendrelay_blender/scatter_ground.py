@@ -217,6 +217,8 @@ def _surfaces(context, explicit_ground, exclusions):
         else:
             continue
         evaluated = obj.evaluated_get(depsgraph)
+        if not evaluated.data.polygons:
+            continue
         matrix = evaluated.matrix_world.copy()
         if abs(matrix.to_3x3().determinant()) < 1e-12:
             continue
@@ -248,7 +250,10 @@ def _terrain_height(soil, water, base, units):
     if not heights:
         return None, 'no_ground'
     height, normal_z = max(heights)
-    lowest = min(z for z, _ in chain(heights, _hits(soil, base, units, from_below=True)))
+    # A closed terrain mesh can have a downward-facing bottom. Only
+    # upward-facing surfaces count as competing places to stand.
+    lower_tops = ((z, normal) for z, normal in _hits(soil, base, units, from_below=True) if normal > 0)
+    lowest = min(z for z, _ in chain(heights, lower_tops))
     if (height - lowest) * units > .08:
         return None, 'ambiguous_ground'
     if any(z > height + .02 / units for z, _ in _hits(water, base, units)):

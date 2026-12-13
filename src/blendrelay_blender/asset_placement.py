@@ -245,7 +245,7 @@ class GroundPlan:
     pad: tuple | None = None
 
 
-def ground_plan(context, obj, *, extra_excluded=(), update=True):
+def ground_plan(context, obj, *, extra_excluded=(), update=True, dependable_ground_only=False):
     if (obj is None or not obj.visible_get(view_layer=context.view_layer)
             or (obj.type != 'MESH' and assets.asset_root(obj) != obj)):
         raise ValueError('Select a movable mesh or organized asset in Object Mode.')
@@ -270,6 +270,9 @@ def ground_plan(context, obj, *, extra_excluded=(), update=True):
     if not points:
         raise ValueError('The asset footing could not be sampled.')
     supports = surfaces_available(footing, points, depsgraph, units, excluded)
+    if dependable_ground_only:
+        from .smart_ground import is_ground_surface
+        supports = [support for support in supports if is_ground_surface(support[0].original)]
     heights = [support_height(supports, point, .12 / units, 1.62 / units) for point in points]
     deltas = [height - point.z for point, height in zip(points, heights) if height is not None]
     required_fraction = .85 if is_stair else .65
@@ -288,6 +291,8 @@ def ground_plan(context, obj, *, extra_excluded=(), update=True):
             return GroundPlan(obj, Vector(), [], pad)
     elif spread > .16:
         raise ValueError('The ground is uneven. Review this placement manually.')
+    elif sum((dz - height) * units <= asset_check.SUPPORT_TOLERANCE_M for height in deltas) < .8 * len(points):
+        raise ValueError('Only part of this footing is supported. Review the contact points.')
     if abs(dz) * units <= asset_check.SUPPORT_TOLERANCE_M:
         raise ValueError('The selected asset is already supported.')
     return GroundPlan(obj, UP * dz, preview_bounds(depsgraph, meshes))
@@ -318,9 +323,10 @@ class BR_OT_GroundAsset(bpy.types.Operator):
         return context.mode == 'OBJECT'
 
     def invoke(self, context, _event):
-        from . import scatter_ground
+        from . import scatter_ground, smart_ground
         source = placement_object(context, self.target)
-        if scatter_ground.is_scatter_batch(source) or (not self.target and len(context.selected_objects) > 1):
+        if (scatter_ground.is_scatter_batch(source) or smart_ground.is_candidate(source)
+                or (not self.target and len(context.selected_objects) > 1)):
             return bpy.ops.blendrelay.ground_selected('INVOKE_DEFAULT', target=self.target)
         area = assets.asset_viewport(context)
         if area is None:

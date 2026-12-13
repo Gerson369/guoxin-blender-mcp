@@ -63,6 +63,8 @@ def family_plan(context, root, members):
 
 def underside_samples(obj, depsgraph, metres_per_unit):
     evaluated = obj.evaluated_get(depsgraph)
+    if not evaluated.data.polygons:
+        return []
     matrix = evaluated.matrix_world
     inverse = matrix.inverted_safe()
     corners = [matrix @ Vector(corner) for corner in evaluated.bound_box]
@@ -96,7 +98,7 @@ def supporting_meshes(obj, samples, depsgraph, metres_per_unit):
     supports = []
     for instance in depsgraph.object_instances:
         mesh = instance.object
-        if (mesh.type != 'MESH' or mesh.original == obj
+        if (mesh.type != 'MESH' or mesh.original == obj or not mesh.data.polygons
                 or assets.is_generated_helper(mesh.original) or NON_SUPPORT.search(mesh.name.replace('_', ' '))):
             continue
         matrix = instance.matrix_world.copy()

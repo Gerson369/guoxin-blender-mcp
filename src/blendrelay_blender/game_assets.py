@@ -570,6 +570,8 @@ def draw_actions(layout, context, *, in_panel=False):
     repair.label(text=tr('Inspection and Repair'))
     repair.operator(asset_check.BR_OT_CheckGameAsset.bl_idname, icon='VIEWZOOM')
     repair.operator('blendrelay.ground_asset', icon='SNAP_FACE')
+    repair.operator('blendrelay.ground_selected', text=tr('Ground All Visible Assets'),
+                    icon='SNAP_FACE').all_models = True
     repair.operator('blendrelay.repair_road_seam', icon='LINKED')
     route_check.draw(repair, context)
     asset_check.draw_latest(repair, context)
@@ -585,6 +587,7 @@ def draw_actions(layout, context, *, in_panel=False):
     preparation.operator('blendrelay.generate_collision', icon='MESH_CUBE')
     preparation.operator('blendrelay.generate_lod', icon='MOD_DECIM')
     preparation.operator('blendrelay.inspect_export_readiness', icon='VIEWZOOM')
+    preparation.operator('blendrelay.inspect_all_assets', icon='VIEWZOOM')
     asset_batch.draw_report(preparation, context)
 
     files = layout.box()

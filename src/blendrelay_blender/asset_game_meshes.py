@@ -2,9 +2,10 @@
 """Preview and generate independent collision proxies and reduced mesh variants."""
 
 from dataclasses import dataclass
-from math import cos, sin, tau
+from math import cos, radians, sin, tau
 import re
 
+import bmesh
 import bpy
 import gpu
 from gpu_extras.batch import batch_for_shader
@@ -13,19 +14,26 @@ from mathutils import Matrix, Vector
 from . import game_assets
 from .localization import tr
 
-MESH_KIND = 'blendrelay_generated_mesh_kind'
+MESH_KIND = game_assets.GENERATED_MESH_KIND
 LOD_COLLECTION = 'BlendRelay LOD'
 MAX_SOURCES = 120
 MAX_TRIANGLES = 500_000
+SMART_STATIC_TRIANGLES = 20_000
+SMART_FITTED_PER_MESH = 6_000
+MAX_CONVEX_VERTICES = 96
+MIN_LOD_TRIANGLES = 48
 PREVIEW_EDGES = 10_000
 TRUNK = re.compile(r'树干|树身|河柳|松树|木棉|\b(?:tree|trunk|willow|pine)\b', re.IGNORECASE)
-FITTED = re.compile(r'地形|山崖|坡道|道路|入户路|路面|栈道|桥|楼梯|木梯|石阶|踏步|台阶|'
+BOX_PROP = re.compile(r'木箱|板条箱|货箱|纸箱|\b(?:box|crate)\b', re.IGNORECASE)
+FITTED = re.compile(r'坡道|道路|入户路|路面|岸路|接路|小径|栈道|码头|桥|楼梯|木梯|石阶|踏步|台阶|'
                     r'建筑|民居|驿舍|围墙|拱门|门框|楼板|'
-                    r'\b(?:terrain|cliff|road|ramp|bridge|walkway|stairs?|building|arch|doorway)\b',
+                    r'\b(?:road|path|ramp|bridge|pier|boardwalk|walkway|stairs?|building|arch|doorway)\b',
                     re.IGNORECASE)
 
-NON_COLLIDING = re.compile(r'水面|水纹|水流|河水|散植批次|树冠|树叶|草丛|草贴片|'
-                           r'\b(?:water|foliage|grass)\b', re.IGNORECASE)
+LANDSCAPE = re.compile(r'地形|山崖|山脊|断崖|\b(?:terrain|landscape|cliff)\b', re.IGNORECASE)
+SCATTER = re.compile(r'散植批次|植被散布|\b(?:scatter(?:ed)?|foliage batch)\b', re.IGNORECASE)
+NON_COLLIDING = re.compile(r'水面|水纹|水流|河水|主河|支溪|树冠|树叶|草丛|草贴片|逐列瓦垄|'
+                           r'\b(?:water|river|foliage|grass)\b', re.IGNORECASE)
 
 BOX_FACES = ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4),
              (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5))
@@ -43,17 +51,25 @@ class Generated:
     kind: str
 
 
-def selected_meshes(context):
+def selected_meshes(context, *, selection=None, expand_parts=False):
     layer_objects = set(context.view_layer.objects)
+    area = game_assets.asset_viewport(context)
+    viewport = area.spaces.active if area else None
     sources = set()
-    for obj in getattr(context, 'selected_objects', ()):
-        if obj.get(game_assets.ROOT_KEY) or obj.type == 'EMPTY':
+    selected = getattr(context, 'selected_objects', ()) if selection is None else selection
+    for obj in selected:
+        if obj not in layer_objects:
+            continue
+        root = game_assets.asset_root(obj) if expand_parts else None
+        if root and game_assets.part_name(obj.name)[1] not in {'movable', 'accessory'}:
+            sources.update(root.children_recursive)
+        elif obj.get(game_assets.ROOT_KEY) or obj.type == 'EMPTY':
             sources.update(obj.children_recursive)
         sources.add(obj)
     return tuple(sorted(
         (obj for obj in sources if obj in layer_objects and obj.type == 'MESH'
          and obj.data is not None and not obj.get(MESH_KIND)
-         and obj.visible_get(view_layer=context.view_layer)),
+         and obj.visible_get(view_layer=context.view_layer, viewport=viewport)),
         key=lambda obj: obj.name.casefold(),
     ))
 
@@ -75,6 +91,83 @@ def _box(coords):
                  high.y if bit & 2 else low.y,
                  high.z if bit & 4 else low.z) for bit in range(8)]
     return vertices, BOX_FACES
+
+
+def _face_vertices(mesh):
+    return {index for polygon in mesh.polygons for index in polygon.vertices}
+
+
+def _separated_islands(mesh, indices):
+    """Reject a single convex proxy when detached clusters would be filled in."""
+    parents = {index: index for index in indices}
+
+    def find(index):
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    for edge in mesh.edges:
+        a, b = edge.vertices
+        if a in parents and b in parents:
+            parents[find(b)] = find(a)
+    groups = {}
+    for index in indices:
+        groups.setdefault(find(index), []).append(mesh.vertices[index].co)
+    if len(groups) < 2:
+        return False
+    if len(groups) > 16:
+        return True
+    bounds = [_bounds(coords) for coords in groups.values()]
+    low, high = _bounds([co for pair in bounds for co in pair])
+    margin = max(high - low) * .02
+    touching = {0}
+    frontier = [0]
+    while frontier:
+        i = frontier.pop()
+        a, b = bounds[i]
+        for j, (c, d) in enumerate(bounds):
+            if j not in touching and all(a[k] <= d[k] + margin and c[k] <= b[k] + margin for k in range(3)):
+                touching.add(j)
+                frontier.append(j)
+    return len(touching) != len(bounds)
+
+
+def _box_like(points):
+    if len(points) != 8:
+        return False
+    low, high = _bounds(points)
+    tolerance = max(high - low) * .0001
+    return len({tuple(abs(point[i] - high[i]) <= tolerance for i in range(3)) for point in points}) == 8 and all(
+        all(min(abs(point[i] - low[i]), abs(point[i] - high[i])) <= tolerance for i in range(3)) for point in points
+    )
+
+
+def _convex(coords):
+    bm = bmesh.new()
+    try:
+        for coord in coords:
+            bm.verts.new(coord)
+        low, high = _bounds(coords)
+        tolerance = max(1e-7, max(high - low) * 1e-6)
+        if min(high - low) <= tolerance:
+            return _box(coords)
+        bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=tolerance)
+        if len(bm.verts) < 4:
+            return _box(coords)
+        hull = bmesh.ops.convex_hull(bm, input=list(bm.verts), use_existing_faces=False)
+        faces = [element for element in hull['geom'] if isinstance(element, bmesh.types.BMFace)]
+        used = {vertex for face in faces for vertex in face.verts}
+        if not 4 <= len(used) <= MAX_CONVEX_VERTICES or not faces:
+            return None
+        ordered = sorted(used, key=lambda vertex: tuple(vertex.co))
+        indices = {vertex: index for index, vertex in enumerate(ordered)}
+        local_faces = [tuple(indices[vertex] for vertex in face.verts) for face in faces]
+        if len(faces) < 4 or any(not edge.is_manifold for face in faces for edge in face.edges):
+            return _box(coords)
+        return [tuple(vertex.co) for vertex in ordered], local_faces
+    finally:
+        bm.free()
 
 
 def _trunk(coords):
@@ -104,11 +197,14 @@ def _trunk(coords):
 def _mode_for(obj, mode):
     if mode != 'AUTO':
         return mode
-    if TRUNK.search(obj.name):
+    name = obj.name.replace('_', ' ')
+    if TRUNK.search(name):
         return 'TRUNK'
-    if game_assets.asset_root(obj) or FITTED.search(obj.name) or game_assets.part_name(obj.name)[1]:
+    if game_assets.asset_root(obj) or FITTED.search(name) or game_assets.part_name(obj.name)[1]:
         return 'FITTED'
-    return 'BOX'
+    if BOX_PROP.search(name):
+        return 'BOX'
+    return 'CONVEX'
 
 
 def _deforming(obj):
@@ -133,15 +229,27 @@ def _make_collision(context, source, kind, budget):
             return None
         mesh.calc_loop_triangles()
         count = len(mesh.loop_triangles)
-        points = [vertex.co.copy() for vertex in mesh.vertices]
+        if count > budget:
+            return None
         if kind == 'FITTED':
-            if count > budget:
-                raise ValueError(tr('Fitted collision is too dense. Select a smaller area or a proxy preset.'))
-            vertices, faces = points, [tuple(tri.vertices) for tri in mesh.loop_triangles]
-        elif kind == 'TRUNK':
-            vertices, faces = _trunk(points)
+            vertices = [vertex.co.copy() for vertex in mesh.vertices]
+            faces = [tuple(tri.vertices) for tri in mesh.loop_triangles]
         else:
-            vertices, faces = _box(points)
+            indices = _face_vertices(mesh)
+            if _separated_islands(mesh, indices):
+                return None
+            points = [mesh.vertices[index].co.copy() for index in sorted(indices)]
+            if kind != 'TRUNK' and _box_like(points):
+                kind = 'BOX'
+            if kind == 'TRUNK':
+                vertices, faces = _trunk(points)
+            elif kind == 'CONVEX':
+                geometry = _convex(points)
+                if geometry is None:
+                    return None
+                vertices, faces = geometry
+            else:
+                vertices, faces = _box(points)
     finally:
         evaluated.to_mesh_clear()
     proxy = bpy.data.meshes.new('BlendRelay collision')
@@ -155,15 +263,24 @@ def _make_collision(context, source, kind, budget):
         raise
 
 
-def _make_lod(context, source, ratio, budget):
+def _keeps_outline(source_mesh, lod_mesh):
+    low, high = _bounds([vertex.co for vertex in source_mesh.vertices])
+    other_low, other_high = _bounds([vertex.co for vertex in lod_mesh.vertices])
+    span = high - low
+    return all(max(abs(low[axis] - other_low[axis]), abs(high[axis] - other_high[axis]))
+               <= max(span[axis] * .04, max(span) * .008, 1e-6) for axis in range(3))
+
+
+def _make_lod(context, source, ratio, budget, *, smart):
     graph = context.evaluated_depsgraph_get()
     evaluated = source.evaluated_get(graph)
     evaluated.data.calc_loop_triangles()
     count = len(evaluated.data.loop_triangles)
-    if count < 8:
-        return None
-    if count > budget:
-        raise ValueError(tr('The mesh selection is too dense. Generate LOD for a smaller selection.'))
+    if count < (MIN_LOD_TRIANGLES if smart else 8) or count > budget:
+        return None, 0
+    structural = smart and _mode_for(source, 'AUTO') == 'FITTED'
+    if smart and not structural and _separated_islands(evaluated.data, _face_vertices(evaluated.data)):
+        return None, count
     work_mesh = bpy.data.meshes.new_from_object(evaluated, preserve_all_data_layers=True, depsgraph=graph)
     work = None
     lod = None
@@ -174,18 +291,26 @@ def _make_lod(context, source, ratio, budget):
         work = bpy.data.objects.new('BlendRelay temporary LOD mesh', work_mesh)
         context.scene.collection.objects.link(work)
         modifier = work.modifiers.new('BlendRelay reduction', 'DECIMATE')
-        modifier.ratio = ratio
-        modifier.use_collapse_triangulate = True
+        if structural:
+            # Keep openings, hard corners and UV/material borders on walls and walkways.
+            modifier.decimate_type = 'DISSOLVE'
+            modifier.angle_limit = radians(4)
+            modifier.delimit = {'NORMAL', 'MATERIAL', 'SEAM', 'SHARP', 'UV'}
+        else:
+            floor = .68 if count < 400 else .55 if count < 2000 else .40
+            modifier.ratio = max(ratio, floor) if smart else ratio
+            modifier.use_collapse_triangulate = True
         context.view_layer.update()
         graph = context.evaluated_depsgraph_get()
         lod = bpy.data.meshes.new_from_object(work.evaluated_get(graph), preserve_all_data_layers=True, depsgraph=graph)
         lod.calc_loop_triangles()
         triangles = len(lod.loop_triangles)
-        if triangles and triangles < count:
+        worthwhile = count - triangles >= max(12, count * .12) if smart else triangles < count
+        if triangles and worthwhile and (not smart or _keeps_outline(work_mesh, lod)):
             result = Generated(source, lod, count, triangles, 'LOD')
             lod = None
-            return result
-        return None
+            return result, count
+        return None, count
     finally:
         if work:
             bpy.data.objects.remove(work, do_unlink=True)
@@ -193,34 +318,45 @@ def _make_lod(context, source, ratio, budget):
         _remove_mesh(lod)
 
 
-def prepare(context, sources, *, mode=None, include_doors=False, ratio=.45):
+def prepare(context, sources, *, mode=None, include_doors=False, ratio=.45, smart=False):
     if not sources:
         raise ValueError(tr('Select one or more visible meshes or an asset root.'))
     if len(sources) > MAX_SOURCES:
         raise ValueError(tr('Too many objects selected. Generate meshes in smaller batches.'))
     prepared, skipped = [], 0
-    budget = MAX_TRIANGLES
+    budget = SMART_STATIC_TRIANGLES if mode == 'AUTO' else MAX_TRIANGLES
     try:
         for source in sources:
-            if _deforming(source):
+            name = source.name.replace('_', ' ')
+            landscape = LANDSCAPE.search(name)
+            movable = game_assets.part_name(source.name)[1] == 'movable'
+            if _deforming(source) or SCATTER.search(name):
                 skipped += 1
                 continue
             if mode is None:
-                result = _make_lod(context, source, ratio, budget)
-            else:
-                if (any(child.get(MESH_KIND) == 'COLLISION' for child in source.children)
-                        or (mode == 'AUTO' and NON_COLLIDING.search(source.name))
-                        or (not include_doors and game_assets.part_name(source.name)[1] == 'movable')):
+                if movable or source.animation_data or source.constraints or (
+                    smart and (landscape or NON_COLLIDING.search(name))
+                ):
                     skipped += 1
                     continue
-                result = _make_collision(context, source, _mode_for(source, mode), budget)
+                result, cost = _make_lod(context, source, ratio, budget, smart=smart)
+                budget -= cost
+            else:
+                if (any(child.get(MESH_KIND) == 'COLLISION' for child in source.children)
+                        or (landscape and mode != 'FITTED')
+                        or (mode == 'AUTO' and NON_COLLIDING.search(name))
+                        or (not include_doors and movable)):
+                    skipped += 1
+                    continue
+                kind = _mode_for(source, mode)
+                limit = min(budget, SMART_FITTED_PER_MESH) if mode == 'AUTO' and kind == 'FITTED' else (
+                    budget if kind == 'FITTED' else MAX_TRIANGLES)
+                result = _make_collision(context, source, kind, limit)
             if result is None:
                 skipped += 1
                 continue
             prepared.append(result)
-            if mode is None:
-                budget -= result.original_triangles
-            elif result.kind == 'FITTED':
+            if result.kind == 'FITTED':
                 budget -= result.triangles
         return prepared, skipped
     except Exception:
@@ -264,7 +400,8 @@ def create_helpers(context, prepared, *, ratio=.45):
                         new_collection = True
                         lod_collection[MESH_KIND] = 'LOD_COLLECTION'
                         context.scene.collection.children.link(lod_collection)
-                suffix = f'_LOD_{round(ratio * 100)}'
+                fraction = ratio if ratio is not None else result.triangles / result.original_triangles
+                suffix = f'_LOD_{round(fraction * 100)}'
                 destination = lod_collection
             else:
                 # Godot GLB import uses the final node-name token to replace
@@ -357,15 +494,18 @@ class _GenerateMesh:
     def poll(cls, context):
         return context.mode == 'OBJECT' and bool(getattr(context, 'selected_objects', ()))
 
+    def _smart_lod(self):
+        # Previously saved scripts may supply only a triangle ratio.
+        return self.adaptive and (self.properties.is_property_set('adaptive')
+                                  or not self.properties.is_property_set('ratio'))
+
     def _selected(self, context):
-        if not hasattr(self, '_source_refs'):
-            return selected_meshes(context)
-        objects = set(context.view_layer.objects)
-        return tuple(source for source in self._source_refs if source in objects)
+        expand = self._smart_lod() if self.is_lod else self.mode == 'AUTO'
+        return selected_meshes(context, selection=getattr(self, '_source_refs', None), expand_parts=expand)
 
     def _prepare(self, context):
         if self.is_lod:
-            return prepare(context, self._selected(context), ratio=self.ratio)
+            return prepare(context, self._selected(context), ratio=self.ratio, smart=self._smart_lod())
         return prepare(context, self._selected(context), mode=self.mode, include_doors=self.include_doors)
 
     def _refresh_preview(self, context):
@@ -386,8 +526,8 @@ class _GenerateMesh:
 
     def invoke(self, context, _event):
         global _preview_handle, _preview_owner
-        self._source_refs = selected_meshes(context)
-        if not self._source_refs:
+        self._source_refs = tuple(context.selected_objects)
+        if not self._selected(context):
             self.report({'WARNING'}, tr('Select one or more visible meshes or an asset root.'))
             return {'CANCELLED'}
         stop_preview()
@@ -426,7 +566,7 @@ class _GenerateMesh:
                 self.report({'WARNING'}, tr('No eligible mesh could be generated.'))
                 return {'CANCELLED'}
             if self.is_lod:
-                generated = create_helpers(context, prepared, ratio=self.ratio)
+                generated = create_helpers(context, prepared, ratio=None if self._smart_lod() else self.ratio)
             else:
                 generated = create_helpers(context, prepared)
         except (RuntimeError, ValueError, TypeError, ReferenceError) as error:
@@ -446,8 +586,9 @@ class BR_OT_GenerateCollision(_GenerateMesh, bpy.types.Operator):
     mode: bpy.props.EnumProperty(
         name='Collision Preset', update=_refresh, default='AUTO', options={'SKIP_SAVE'},
         items=(
-            ('AUTO', 'Automatic', 'Choose a trunk, box or fitted collider based on the mesh and its asset'),
+            ('AUTO', 'Automatic', 'Match the selected asset to a simple or fitted collider'),
             ('BOX', 'Box Proxy', 'A simple box for crates and small props'),
+            ('CONVEX', 'Convex Proxy', 'A tight hull for a single compact prop'),
             ('TRUNK', 'Trunk Proxy', 'A narrow convex proxy following the lower tree trunk'),
             ('FITTED', 'Fitted Static Mesh', 'Triangulate static walkable surfaces while keeping existing openings'),
         ),
@@ -461,6 +602,9 @@ class BR_OT_GenerateCollision(_GenerateMesh, bpy.types.Operator):
         layout.prop(self, 'include_doors')
         self._draw_result(layout)
         layout.label(text=tr('Openings follow the source geometry in fitted mode.'), icon='INFO')
+        layout.label(text=tr('Detached parts are skipped for convex proxies.'), icon='INFO')
+        if self.mode == 'AUTO':
+            layout.label(text=tr('Automatic mode skips large terrain and scatter batches.'), icon='INFO')
 
 
 class BR_OT_GenerateLOD(_GenerateMesh, bpy.types.Operator):
@@ -469,12 +613,18 @@ class BR_OT_GenerateLOD(_GenerateMesh, bpy.types.Operator):
     bl_description = 'Preview a reduced static mesh variant and keep the original asset'
     is_lod = True
 
+    adaptive: bpy.props.BoolProperty(name='Smart LOD Budget', default=True, update=_refresh,
+                                     options={'SKIP_SAVE'})
     ratio: bpy.props.FloatProperty(name='Triangle Ratio', default=.45, min=.05, max=.95, subtype='FACTOR',
                                   update=_refresh, options={'SKIP_SAVE'})
 
     def draw(self, _context):
         layout = self.layout
-        layout.prop(self, 'ratio')
+        layout.prop(self, 'adaptive')
+        if self.adaptive:
+            layout.label(text=tr('Preserves structural edges and skips very simple meshes.'), icon='INFO')
+        else:
+            layout.prop(self, 'ratio')
         self._draw_result(layout)
         layout.label(text=tr('Saved variants appear hidden in the BlendRelay LOD collection.'),
                      icon='OUTLINER_COLLECTION')
