@@ -1643,10 +1643,23 @@ def _use_followup(scene, index):
     return True
 
 
-def _draw_followups(bounds, scene, x, width, y, s, measure_only=False, compact=False):
+def _draw_followups(bounds, scene, x, width, y, s, room, measure_only=False):
     if not _suggestion_visible(scene):
         return 0
-    if compact:
+    suggestions = STATE['followups']
+    columns = len(suggestions) if width >= 600 * s else 1
+    gap, heading, padding = 6 * s, 21 * s, 9 * s
+    font_size, line_height = 11.5 * s, 16 * s
+    card_width = (width - (columns - 1) * gap) / columns
+    lines = [_wrap(draft, card_width - 2 * padding, font_size) for draft in suggestions]
+    card_lines = [len(card) for card in lines]
+    card_lines[0] += 1  # Reserve a line for the recommended badge.
+    row_heights = [
+        max(card_lines[start:start + columns]) * line_height + 2 * padding
+        for start in range(0, len(card_lines), columns)
+    ]
+    height = heading + sum(row_heights) + gap * len(row_heights)
+    if height > room:
         if not measure_only:
             label = tr('Suggested next steps')
             button = (x, y + 2 * s, min(width, _measure(label, 11 * s) + 26 * s), 26 * s)
@@ -1654,29 +1667,28 @@ def _draw_followups(bounds, scene, x, width, y, s, measure_only=False, compact=F
             _box(*button, 8 * s, SURFACE_HI if hot else SURFACE, BORDER)
             hud._draw_text_centered(label, *button, size=11 * s, color=TEXT)
         return 30 * s
-    # Stack on narrow sidebars, line up as three cards in the horizontal dock.
-    columns = 3 if width >= 600 * s else 1
-    gap, row_height, heading = 6 * s, 27 * s, 21 * s
-    card_width = (width - (columns - 1) * gap) / columns
-    height = heading + (3 // columns) * (row_height + gap)
     if measure_only:
         return height
+
     _text(tr('Suggested next steps'), x + 3 * s, y + height - 13 * s, 11 * s, MUTED)
-    for index, draft in enumerate(STATE['followups']):
-        bx = x + index % columns * (card_width + gap)
-        by = y + height - heading - (index // columns + 1) * (row_height + gap)
-        rect = (bx, by, card_width, row_height)
+    top = y + height - heading
+    for index, card in enumerate(lines):
+        row, col = divmod(index, columns)
+        bx = x + col * (card_width + gap)
+        card_top = top - sum(row_heights[:row]) - row * gap
+        rect = (bx, card_top - row_heights[row], card_width, row_heights[row])
         hot = _click(bounds, f'followup:{index}', rect)
         recommended = index == 0
         fill = (0.14, 0.18, 0.23, 1.0) if recommended else SURFACE
         edge = (0.27, 0.39, 0.49, 1.0) if recommended else BORDER
         _box(*rect, 9 * s, SURFACE_HI if hot else fill, edge)
-        tag = tr('Recommended · Tab') if recommended else ''
-        text_x = bx + 9 * s
-        if tag:
-            _text(tag, text_x, by + 9 * s, 10.5 * s, ACCENT)
-            text_x += _measure(tag, 10.5 * s) + 9 * s
-        _text(_fit(draft, bx + card_width - text_x - 8 * s, 11 * s), text_x, by + 9 * s, 11 * s, MUTED)
+        baseline = _baseline(card_top - padding, line_height, font_size)
+        if recommended:
+            _text(tr('Recommended · Tab'), bx + padding, baseline, 10.5 * s, ACCENT)
+            baseline -= line_height
+        for line in card:
+            _text(line, bx + padding, baseline, font_size, TEXT)
+            baseline -= line_height
     return height
 
 
@@ -1947,7 +1959,8 @@ def draw_editor():
     queue_y = preview_y + preview_h
     queue_height = _draw_queue_notice(bounds, scene, x, queue_y, width, s, measure_only=True)
     suggestions_y = queue_y + queue_height
-    suggestions_h = _draw_followups(bounds, scene, x, width, suggestions_y, s, measure_only=True, compact=compact)
+    suggestions_room = rh - header_h - suggestions_y - 24 * s
+    suggestions_h = _draw_followups(bounds, scene, x, width, suggestions_y, s, suggestions_room, measure_only=True)
     covered_top = suggestions_y + suggestions_h + 4 * s
     conv_top = rh - header_h
     conv_bottom = 0 if floating else min(covered_top, conv_top - 12 * s)
@@ -1986,7 +1999,7 @@ def draw_editor():
     if preview_h:
         _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y)
     _draw_queue_notice(bounds, scene, x, queue_y, width, s)
-    _draw_followups(bounds, scene, x, width, suggestions_y, s, compact=compact)
+    _draw_followups(bounds, scene, x, width, suggestions_y, s, suggestions_room)
 
     above = min(covered_top + 2 * s, conv_top - 28 * s)
     if hint := bounds.get('rewrite_hint'):
@@ -2353,9 +2366,17 @@ def _activate(context, area, region, key):
         _use_followup(context.scene, int(argument))
     elif name == 'followup_menu':
         def draw(menu, _context):
+            scale = _ui_scale()
+            menu.layout.ui_units_x = 24
             for index, suggestion in enumerate(STATE['followups']):
-                label = tr('Recommended · Tab') + '  ' + suggestion if index == 0 else suggestion
-                menu.layout.operator(BR_OT_UseFollowup.bl_idname, text=label).index = index
+                if index:
+                    menu.layout.separator()
+                else:
+                    menu.layout.label(text=tr('Recommended · Tab'))
+                for line in _wrap(suggestion, 360 * scale, 13 * scale):
+                    menu.layout.label(text=line)
+                menu.layout.operator(BR_OT_UseFollowup.bl_idname, text=tr('Use in draft'),
+                                     icon='IMPORT').index = index
         with context.temp_override(area=area, region=region):
             context.window_manager.popup_menu(draw)
     elif name == 'composer_stop':

@@ -489,6 +489,7 @@ MESSAGES.update({
     "Add image to draft": "添加到聊天草稿",
     "Suggested next steps": "下一步建议",
     "Recommended · Tab": "推荐 · Tab",
+    "Use in draft": "填入草稿",
 })
 
 
