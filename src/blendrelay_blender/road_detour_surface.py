@@ -37,6 +37,13 @@ class RoadHit:
     material_index: int
 
 
+@dataclass(frozen=True)
+class RoadPick:
+    point: Vector
+    source: bpy.types.Object
+    material_index: int
+
+
 @dataclass
 class Road:
     source: bpy.types.Object
@@ -45,6 +52,8 @@ class Road:
     materials: tuple
     metres: float
     bounds: tuple[Vector, Vector]
+    pinned: bool = False
+    pinned_material: int | None = None
 
     @property
     def name(self):
@@ -98,11 +107,13 @@ def _world_bounds(obj):
                  for extreme in (min, max))
 
 
-def _road(obj, evaluated, named, road_materials, metres, bounds):
+def _road(obj, evaluated, named, road_materials, metres, bounds, *, material_index=None, pinned=False):
     matrix = evaluated.matrix_world
     normals = matrix.to_3x3().inverted_safe().transposed()
     faces, material_indices = [], []
     for face in evaluated.data.polygons:
+        if material_index is not None and face.material_index != material_index:
+            continue
         if not named and face.material_index not in road_materials:
             continue
         normal = normals @ face.normal
@@ -113,8 +124,12 @@ def _road(obj, evaluated, named, road_materials, metres, bounds):
         return None
     points = [matrix @ vert.co for vert in evaluated.data.vertices]
     bvh = BVHTree.FromPolygons(points, faces)
+    if not named or material_index is not None:
+        used = {index for face in faces for index in face}
+        bounds = tuple(Vector(extreme(points[index][axis] for index in used) for axis in range(3))
+                       for extreme in (min, max))
     materials = tuple(slot.material.original if slot.material else None for slot in evaluated.material_slots)
-    return Road(obj, bvh, tuple(material_indices), materials, metres, bounds)
+    return Road(obj, bvh, tuple(material_indices), materials, metres, bounds, pinned, material_index)
 
 
 def _recognition_points(points):
@@ -126,13 +141,20 @@ def _recognition_points(points):
                                 for a, b in pairwise(points) for fraction in (.25, .5, .75))
 
 
-def recognize(context, points=()):
-    """Find a selected road or the most-supported road along picked points."""
+def recognize(context, points=(), *, source=None, material_index=None):
+    """Find a road. An explicit source and material never fall back to a different mesh."""
     selected = tuple(getattr(context, 'selected_objects', ()) or ())
     active = context.view_layer.objects.active
     nearby = _recognition_points(tuple(Vector(point) for point in points))
     probe = route_probe._Probe(context)
-    if nearby:
+    if source is not None:
+        if (context.view_layer.objects.get(source.name) != source
+                or not source.visible_get(view_layer=probe.layer, viewport=probe.viewport)):
+            return None
+        objects = (source,)
+    elif material_index is not None:
+        return None
+    elif nearby:
         objects = tuple(context.visible_objects)
         if probe.viewport and probe.viewport.local_view:
             objects = tuple(obj for obj in objects if obj.local_view_get(probe.viewport))
@@ -140,6 +162,8 @@ def recognize(context, points=()):
         objects = selected
     best, best_rank = None, (0, 0, 0, 0)
     for obj in objects:
+        if obj.get(DETOUR_MARK):
+            continue
         name_hint, materials = _road_kinds(obj)
         if not name_hint and not materials:
             continue
@@ -147,7 +171,8 @@ def recognize(context, points=()):
         bounds = low, high = _world_bounds(evaluated)
         if nearby and not any(low.x <= point.x <= high.x and low.y <= point.y <= high.y for point in nearby):
             continue
-        candidate = _road(obj, evaluated, name_hint, materials, probe.scale, bounds)
+        candidate = _road(obj, evaluated, name_hint, materials, probe.scale, bounds,
+                          material_index=material_index, pinned=source is not None)
         if candidate is None:
             continue
         hits = [(point, hit) for point in nearby if (hit := candidate.hit(point))]
@@ -161,9 +186,40 @@ def recognize(context, points=()):
         rank = (score, obj == active and obj in selected, name_hint, obj in selected)
         if rank > best_rank:
             best, best_rank = candidate, rank
-    if not nearby and best and len(selected) > 1 and active != best.source:
+    if source is None and not nearby and best and len(selected) > 1 and active != best.source:
         return None  # A non-active choice among several assets requires picking a route.
     return best
+
+
+def pick(context, origin, direction, distance, *, source=None, material_index=None):
+    """Pick the visible source pavement and its exact material region."""
+    if not direction.length_squared:
+        return None
+    direction = direction.normalized()
+    probe = route_probe._Probe(context)
+    for _ in range(12):
+        front = probe.ray(origin, direction, distance, accept_water=True)
+        if front is None:
+            return None
+        visible = probe.layer.objects.get(front.name)
+        if visible is not None and visible.get(DETOUR_MARK):
+            distance -= (front.point - origin).length + probe.epsilon
+            if distance <= 0:
+                return None
+            origin = front.point + direction * probe.epsilon
+            continue  # A previous repair is not the source pavement.
+        if (visible is None or (source is not None and visible != source)
+                or front.kind != 'solid' or front.normal.z <= .10):
+            return None
+        road = recognize(context, (front.point,), source=visible, material_index=material_index)
+        if road is None:
+            return None
+        point, normal, index, _ = road.bvh.ray_cast(origin, direction, distance)
+        if (point is None or (point - front.point).length * probe.scale > .015
+                or abs(normal.z) < .48 or probe.water_above(point)):
+            return None
+        return RoadPick(point, road.source, road.material_indices[index])
+    return None
 
 
 def _source_width(road, point, direction, minimum):
@@ -321,7 +377,8 @@ def prepare(context, road, bypass, *, width_m, height_m, step_m, slope_deg):
         raise ValueError('A road surface could not be recognized for this detour.')
     probe = route_probe._Probe(context)
     stations = route_probe._stations(bypass, probe.scale, width_m)
-    if not any(road.contains(station.point) for station in (stations[0], stations[-1])):
+    connects = all if road.pinned else any
+    if not connects(road.contains(station.point) for station in (stations[0], stations[-1])):
         raise ValueError('The detour does not reconnect to the recognized road.')
     nominal = min(_source_width(road, station.point, station.direction, width_m)
                   for station in (stations[0], stations[-1]))
@@ -338,10 +395,13 @@ def prepare(context, road, bypass, *, width_m, height_m, step_m, slope_deg):
             if width == width_m:
                 raise
             continue
-        hit = next((hit for station in (stations[0], stations[-1], *stations[1:-1])
-                    if (hit := road.hit(station.point)) is not None
-                    and hit.material_index < len(road.materials) and road.materials[hit.material_index]), None)
-        material = road.materials[hit.material_index] if hit else next((mat for mat in road.materials if mat), None)
+        if road.pinned_material is not None:
+            material = road.materials[road.pinned_material] if road.pinned_material < len(road.materials) else None
+        else:
+            hit = next((hit for station in (stations[0], stations[-1], *stations[1:-1])
+                        if (hit := road.hit(station.point)) is not None
+                        and hit.material_index < len(road.materials) and road.materials[hit.material_index]), None)
+            material = road.materials[hit.material_index] if hit else next((mat for mat in road.materials if mat), None)
         return StripPlan(road.source, context.scene, verts, triangles, uv, preview, material, width, off_road)
     raise ValueError(_UNSUPPORTED)
 

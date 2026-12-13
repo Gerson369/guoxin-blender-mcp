@@ -10,7 +10,6 @@ from . import road_detour_surface, route_probe, scatter_ground
 
 FENCE_NAME = re.compile(
     r'篱笆|木篱|竹篱|围栏|栅栏|栅门|护栏|栏杆|\b(?:fence|railing|palisade|guardrail)\b', re.I)
-MAX_FENCES = 48
 
 
 def _section(samples, base, scale):
@@ -54,7 +53,7 @@ def _fence_sections(obj, probe):
     return tuple(sorted(rails, key=lambda section: section[3], reverse=True)[:16])
 
 
-def _trial_pairs(context, probe, section, road, width_m, step_m):
+def _trial_pairs(context, probe, section, width_m, step_m):
     middle, along, across, length, thickness = section
     count = max(1, min(12, ceil(length * probe.scale / .55)))
     spacing = length / (count + 1)
@@ -65,7 +64,7 @@ def _trial_pairs(context, probe, section, road, width_m, step_m):
         if not hit or hit.kind != 'solid':
             continue
         center = hit.point
-        source = road or road_detour_surface.recognize(context, (center,))
+        source = road_detour_surface.recognize(context, (center,))
         if source is None or not source.contains(center):
             continue
         # Both ends must land on the same real road, with the obstruction in
@@ -78,55 +77,20 @@ def _trial_pairs(context, probe, section, road, width_m, step_m):
                                     rise_m=max(.40, step_m + .10), drop_m=max(.50, step_m + .17))
                         for sign in (-1, 1)]
                 if all(hit and hit.kind == 'solid' and source.contains(hit.point) for hit in ends):
-                    yield center, (ends[0].point, ends[1].point)
+                    yield ends[0].point, ends[1].point
 
 
 def seed(context, limits):
-    """Check a selected road or fence without guessing among several crossings."""
+    """Check an explicitly selected fence. A selected road alone has no route direction."""
     active = context.active_object
-    if active is None or active.type != 'MESH':
-        return None
-    is_fence = FENCE_NAME.search(active.name.replace('_', ' '))
-    road = None if is_fence else road_detour_surface.recognize(context)
-    if not is_fence and road is None:
+    if (active is None or active.type != 'MESH' or not FENCE_NAME.search(active.name.replace('_', ' '))
+            or active not in tuple(getattr(context, 'selected_objects', ()) or ())):
         return None
     probe = route_probe._Probe(context)
-    if is_fence:
-        fences = (active,)
-    else:
-        corners = [road.source.matrix_world @ Vector(corner) for corner in road.source.bound_box]
-        bounds = tuple((min(point[i] for point in corners), max(point[i] for point in corners))
-                       for i in range(3))
-        fences = tuple(obj for obj in context.visible_objects
-                       if obj.type == 'MESH' and FENCE_NAME.search(obj.name.replace('_', ' '))
-                       and _near_bounds(obj, bounds, 1.2 / probe.scale))
-        if len(fences) > MAX_FENCES:
-            return None
-    match = None
-    for fence in fences:
-        found = None
-        for section in _fence_sections(fence, probe):
-            for center, pair in _trial_pairs(context, probe, section, road, limits['width_m'], limits['step_m']):
-                result = route_probe.analyze(context, pair, **limits)
-                if not any(issue.kind in {'narrow', 'clearance'} and issue.obstacle == fence.name
-                           for issue in result.issues):
-                    continue
-                found = center, pair
-                break
-            if found:
-                break
-        if not found:
-            continue
-        if is_fence:
-            return found[1]
-        if match is not None and (found[0] - match[0]).xy.length * probe.scale > max(.5, limits['width_m']):
-            return None
-        match = match or found
-    return match[1] if match is not None else None
-
-
-def _near_bounds(obj, bounds, margin):
-    corners = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
-    return all(min(point[i] for point in corners) <= high + margin
-               and max(point[i] for point in corners) >= low - margin
-               for i, (low, high) in enumerate(bounds))
+    for section in _fence_sections(active, probe):
+        for pair in _trial_pairs(context, probe, section, limits['width_m'], limits['step_m']):
+            result = route_probe.analyze(context, pair, **limits)
+            if any(issue.kind in {'narrow', 'clearance'} and issue.obstacle == active.name
+                   for issue in result.issues):
+                return pair
+    return None

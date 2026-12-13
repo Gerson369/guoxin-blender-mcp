@@ -34,6 +34,7 @@ DETOUR_COLOR = (.35, .96, .58, 1)
 _reports = {}
 _pickers = {}
 _handler = None
+_hint_handler = None
 
 
 class BR_PG_RouteSettings(bpy.types.PropertyGroup):
@@ -53,6 +54,7 @@ class Review:
     focus: int = -1
     visible: bool = True
     road: str = ''
+    road_material: int | None = None
     detour: route_detour.Detour | None = None
     strip: road_detour_surface.StripPlan | None = None
     detour_note: str = ''
@@ -80,11 +82,58 @@ def _redraw(context):
         area.tag_redraw()
 
 
-def _store_review(context, points):
+def _active_picker(context):
+    if not context.window:
+        return None
+    picker = _pickers.get(context.window.as_pointer())
+    if picker and picker._screen == context.screen and picker._scene == context.scene:
+        return picker
+    return None
+
+
+def _draw_picker_hint():
+    context = bpy.context
+    picker = _active_picker(context)
+    if not picker or context.area != picker._area or not context.region:
+        return
+    from . import ai_editor, viewport_hud
+    area, region = context.area, context.region
+    scale = ai_editor._ui_scale()
+    canvas = ai_editor._canvas_width(area, region)
+    available = canvas - 28 * scale
+    if available < 130 * scale or region.height < 120 * scale:
+        return None
+    size = 13 * scale
+    label = ai_editor._fit(picker._message, available - 22 * scale, size)
+    width = ai_editor._measure(label, size) + 26 * scale
+    height = 34 * scale
+    top = min((region.y + region.height, *(item.y for item in area.regions
+               if item.type in {'HEADER', 'TOOL_HEADER'} and item.height > 1
+               and item.y > region.y + region.height / 2)))
+    x, y = (canvas - width) / 2, top - region.y - height - 16 * scale
+    viewport_hud._draw_rounded_box(x, y, width, height, 8 * scale, (0.055, 0.10, 0.16, .96),
+                                  border_color=PATH_COLOR)
+    viewport_hud._draw_text_centered(label, x, y, width, height, size=size)
+
+
+def _road_in_report(context, review):
+    if not review.road:
+        return road_detour_surface.recognize(context, review.points)
+    source = context.view_layer.objects.get(review.road)
+    if source is None:
+        return None
+    return road_detour_surface.recognize(context, review.points, source=source,
+                                         material_index=review.road_material)
+
+
+def _store_review(context, points, road_name='', road_material=None):
     limits = _limits(context.scene)
     context.view_layer.update()
-    review = Review(tuple(point.copy() for point in points), limits, route_probe.analyze(context, points, **limits))
-    road = road_detour_surface.recognize(context, review.points)
+    review = Review(tuple(point.copy() for point in points), limits, route_probe.analyze(context, points, **limits),
+                    road=road_name, road_material=road_material)
+    road = _road_in_report(context, review)
+    if road_name and not road:
+        raise ValueError('The selected pavement changed. Pick the road again.')
     if road:
         review.road = road.name
     _reports[_key(context)] = review
@@ -143,7 +192,7 @@ def _draw_overlay():
         gpu.state.depth_test_set(depth)
 
 
-def _pick_point(context, area, region, event):
+def _pick_pavement(context, area, region, event, source=None, material_index=None):
     with context.temp_override(area=area, region=region):
         view = context.region_data
         if not view:
@@ -152,7 +201,8 @@ def _pick_point(context, area, region, event):
         coords = (event.mouse_x - region.x, event.mouse_y - region.y)
         origin = view3d_utils.region_2d_to_origin_3d(region, view, coords, clamp=space.clip_end)
         direction = view3d_utils.region_2d_to_vector_3d(region, view, coords)
-        return route_probe.pick_surface(context, origin, direction, space.clip_end)
+        return road_detour_surface.pick(context, origin, direction, space.clip_end, source=source,
+                                        material_index=material_index)
 
 
 class BR_OT_CheckRoute(bpy.types.Operator):
@@ -162,11 +212,18 @@ class BR_OT_CheckRoute(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and context.window is not None and _viewport(context)[1] is not None
+        if context.mode != 'OBJECT':
+            cls.poll_message_set(tr('Switch to Object Mode to check a road.'))
+            return False
+        if not context.window or _viewport(context)[1] is None:
+            cls.poll_message_set(tr('Open a 3D viewport to check a road.'))
+            return False
+        return True
 
     def _hint(self, message, **values):
-        self._area.header_text_set(tr(message, **values))
-        self._area.tag_redraw()
+        self._message = tr(message, **values)
+        for area in self._screen.areas:
+            area.tag_redraw()
 
     def _auto_check(self, context):
         area, region = _viewport(context)
@@ -182,87 +239,172 @@ class BR_OT_CheckRoute(bpy.types.Operator):
 
     def execute(self, context):
         result = self._auto_check(context)
-        if result is None:
-            self.report({'INFO'}, tr('Pick the start and end to check this road.'))
-        return result or {'CANCELLED'}
-
-    def invoke(self, context, _event):
-        self._window_id = context.window.as_pointer()
-        if self._window_id in _pickers:
-            return {'CANCELLED'}
-        result = self._auto_check(context)
         if result is not None:
             return result
-        self._area, _ = _viewport(context)
+        if bpy.app.background:
+            self.report({'INFO'}, tr('Pick the start and end to check this road.'))
+            return {'CANCELLED'}
+        return self._start_picker(context)
+
+    def invoke(self, context, _event):
+        return self.execute(context)
+
+    def _start_picker(self, context):
+        from . import viewport_hud
+        area, region = _viewport(context)
+        if region is None:
+            self.report({'WARNING'}, tr('Open a 3D viewport to check a road.'))
+            return {'CANCELLED'}
+        self._window_id = context.window.as_pointer()
+        previous = _pickers.get(self._window_id)
+        if previous is not None:
+            previous.cancel(context)
+        self._area = area
         self._scene, self._screen = context.scene, context.screen
         self._points = []
+        self._road_name, self._road_material = '', None
         _pickers[self._window_id] = self
-        self._hint('Click the route start · Esc cancels')
-        context.window_manager.modal_handler_add(self)
+        self._update_hint()
+        viewport_hud.clear_prompt_focus()
+        try:
+            # Keep the launching sidebar interactive. Only the actual pick and
+            # geometry check override context to the target 3D viewport.
+            context.window_manager.modal_handler_add(self)
+        except (ReferenceError, RuntimeError, ValueError):
+            self.cancel(context)
+            self.report({'WARNING'}, tr('Could not start road picking. Open a 3D viewport and try again.'))
+            return {'CANCELLED'}
         return {'RUNNING_MODAL'}
 
     def cancel(self, _context):
         if _pickers.get(getattr(self, '_window_id', None)) is self:
             _pickers.pop(self._window_id, None)
+            try:
+                for area in self._screen.areas:
+                    area.tag_redraw()
+            except ReferenceError:
+                pass
+
+    def finish(self, operator, context):
+        if len(self._points) < 2:
+            self._hint('Pick at least two points to check the route.')
+            return None
+        region = next((r for r in self._area.regions if r.type == 'WINDOW'), None)
+        if region is None:
+            return {'CANCELLED'}
+        with context.temp_override(area=self._area, region=region):
+            result = self._run_check(operator, context)
+        if result == {'FINISHED'}:
+            self.cancel(context)
+        return result
+
+    def _run_check(self, operator, context):
+        source = context.view_layer.objects.get(self._road_name)
+        if source is None:
+            self._hint('The selected pavement changed. Pick the road again.')
+            return {'CANCELLED'}
+        road = road_detour_surface.recognize(context, self._points, source=source,
+                                             material_index=self._road_material)
+        if road is None:
+            self._hint('The selected pavement changed. Pick the road again.')
+            return {'CANCELLED'}
+        limits = _limits(context.scene)
         try:
-            if hasattr(self, '_area'):
-                self._area.header_text_set(None)
-                self._area.tag_redraw()
-        except ReferenceError:
-            pass
+            stations = route_probe._stations(self._points, road.metres, limits['width_m'])
+        except ValueError as error:
+            self._hint(str(error))
+            return {'CANCELLED'}
+        # On a branched road, a straight A–B chord can cut across a yard or
+        # another lane. Check the actual clicked span, and ask for bend points
+        # if the chord spends more than a short seam-width off that pavement.
+        last_on_road = 0.
+        for station in stations:
+            if road.contains(station.point):
+                last_on_road = station.distance_m
+            elif station.distance_m - last_on_road > .40:
+                self._hint('The line leaves this road. Remove the last point and add a point at the bend.')
+                return {'CANCELLED'}
+        return _run(operator, context, self._points, self._road_name, self._road_material)
 
     def modal(self, context, event):
-        if (_pickers.get(self._window_id) is not self or self._scene != context.scene
-                or self._screen != context.screen or self._area not in tuple(context.screen.areas)
+        if (_active_picker(context) is not self or self._area not in tuple(context.screen.areas)
                 or self._area.type != 'VIEW_3D' or context.mode != 'OBJECT'):
             self.cancel(context)
             return {'CANCELLED'}
         if event.value != 'PRESS':
             return {'PASS_THROUGH'}
-        if event.type in {'ESC', 'RIGHTMOUSE'}:
+        if event.type == 'ESC':
             self.cancel(context)
             return {'CANCELLED'}
         if event.type in {'RET', 'NUMPAD_ENTER'}:
-            if len(self._points) < 2:
-                self._hint('Pick at least two points to check the route.')
-                return {'RUNNING_MODAL'}
-            region = next((r for r in self._area.regions if r.type == 'WINDOW'), None)
-            self.cancel(context)
-            if not region:
-                return {'CANCELLED'}
-            with context.temp_override(area=self._area, region=region):
-                return _run(self, context, self._points)
+            status = self.finish(self, context)
+            return {'FINISHED'} if status == {'FINISHED'} else {'RUNNING_MODAL'}
         if event.type == 'BACK_SPACE':
             if self._points:
                 self._points.pop()
+            if not self._points:
+                self._road_name, self._road_material = '', None
             self._update_hint()
             return {'RUNNING_MODAL'}
-        if event.type != 'LEFTMOUSE':
+        if event.type not in {'LEFTMOUSE', 'RIGHTMOUSE'}:
             return {'PASS_THROUGH'}
         hit = asset_selection.viewport_region(self._screen, event.mouse_x, event.mouse_y)
         if not hit or hit[0] != self._area:
-            return {'RUNNING_MODAL'}
+            return {'PASS_THROUGH'}
+        if event.type == 'RIGHTMOUSE':
+            self.cancel(context)
+            return {'CANCELLED'}
         if len(self._points) >= MAX_POINTS:
             self._hint('Point limit reached · Enter checks the route')
             return {'RUNNING_MODAL'}
-        point = _pick_point(context, *hit, event)
-        if point is None or (self._points and (point - self._points[-1]).xy.length < 1e-4):
+        source = context.view_layer.objects.get(self._road_name) if self._road_name else None
+        pavement = _pick_pavement(context, *hit, event, source=source, material_index=self._road_material)
+        if pavement is None:
+            self._hint('Click on the same road surface as point A.' if self._road_name
+                       else 'Click on the road surface itself.')
+            return {'RUNNING_MODAL'}
+        if self._road_name and (pavement.source.name != self._road_name
+                                or pavement.material_index != self._road_material):
+            self._hint('Click on the same road surface as point A.')
+            return {'RUNNING_MODAL'}
+        point = pavement.point
+        if self._points and (point - self._points[-1]).xy.length < 1e-4:
             self._hint('Click a different visible surface on the route.')
             return {'RUNNING_MODAL'}
+        self._road_name, self._road_material = pavement.source.name, pavement.material_index
         self._points.append(point)
         self._update_hint()
         return {'RUNNING_MODAL'}
 
     def _update_hint(self):
-        if self._points:
+        if len(self._points) >= 2:
             self._hint('{count} points · Click to add · Enter checks · Backspace removes', count=len(self._points))
+        elif self._points:
+            self._hint('A selected · Click point B on the same road')
         else:
-            self._hint('Click the route start · Esc cancels')
+            self._hint('Road check started · Click point A on the road in the 3D viewport')
 
 
-def _run(operator, context, points):
+class BR_OT_RoutePickAction(bpy.types.Operator):
+    bl_idname = 'blendrelay.route_pick_action'
+    bl_label = 'Check This Road Section'
+    bl_options = {'INTERNAL'}
+
+    cancel_picking: bpy.props.BoolProperty(default=False, options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        picker = _active_picker(context)
+        if picker is None:
+            return {'CANCELLED'}
+        if self.cancel_picking:
+            picker.cancel(context)
+            return {'FINISHED'}
+        return picker.finish(self, context) or {'CANCELLED'}
+
+
+def _run(operator, context, points, road_name='', road_material=None):
     try:
-        review = _store_review(context, points)
+        review = _store_review(context, points, road_name, road_material)
     except (RuntimeError, ValueError) as error:
         operator.report({'WARNING'}, tr(str(error)))
         return {'CANCELLED'}
@@ -280,7 +422,7 @@ def _preview_detour(context, review):
     review.detour_note = ''
     try:
         context.view_layer.update()
-        road = road_detour_surface.recognize(context, review.points)
+        road = _road_in_report(context, review)
         if not road:
             raise ValueError('No existing road could be identified at the route ends.')
         review.road = road.name
@@ -345,7 +487,7 @@ class BR_OT_ApplyRoadDetour(bpy.types.Operator):
 def _apply_detour(context, review):
     context.view_layer.update()
     detour = review.detour
-    road = road_detour_surface.recognize(context, review.points)
+    road = _road_in_report(context, review)
     changed = 'The road or ground changed. Recheck and preview the detour again.'
     if road is None or road.name != review.road:
         raise ValueError(changed)
@@ -379,7 +521,7 @@ def _apply_detour(context, review):
         raise
     if patch is None:
         _save_route_guide(context, detour.points, road.name, units)
-    return Review(detour.points, review.limits, result, road=road.name, applied=True,
+    return Review(detour.points, review.limits, result, road=road.name, road_material=review.road_material, applied=True,
                   used_existing_road=patch is None)
 
 
@@ -453,7 +595,8 @@ class BR_OT_AdjustRouteObstacle(bpy.types.Operator):
             except (ReferenceError, RuntimeError, ValueError) as error:
                 self.report({'WARNING'}, tr(str(error)))
                 return {'CANCELLED'}
-        _reports[_key(context)] = Review(review.points, review.limits, moved.result, road=review.road)
+        _reports[_key(context)] = Review(review.points, review.limits, moved.result, road=review.road,
+                                         road_material=review.road_material)
         _redraw(context)
         self.report({'INFO'}, tr('Moved {name} by {distance:.2f} m and rechecked the original route.',
                                  name=moved.name, distance=moved.distance_m))
@@ -470,7 +613,7 @@ class BR_OT_RecheckRoute(bpy.types.Operator):
         area, region = _viewport(context)
         if review and region:
             with context.temp_override(area=area, region=region):
-                return _run(self, context, review.points)
+                return _run(self, context, review.points, review.road, review.road_material)
         return {'CANCELLED'}
 
 
@@ -526,7 +669,29 @@ class BR_OT_RouteReportAction(bpy.types.Operator):
 
 def draw(layout, context):
     settings = context.scene.blendrelay_route_settings
-    layout.operator(BR_OT_CheckRoute.bl_idname, icon='TRACKING_FORWARDS')
+    picker = _active_picker(context)
+    launch = layout.row()
+    launch.operator_context = 'INVOKE_DEFAULT'
+    launch.operator(BR_OT_CheckRoute.bl_idname, icon='TRACKING_FORWARDS',
+                    text=tr('Restart Road Picking' if picker else 'Check Walkable Route'))
+    if picker:
+        status = layout.box()
+        status.label(text=tr('Picking road points · {count} selected', count=len(picker._points)),
+                     icon='RESTRICT_SELECT_OFF')
+        status.label(text=tr('Pick A and B in the 3D viewport.'))
+        if picker._road_name:
+            status.label(text=picker._road_name, icon='MESH_GRID')
+        actions = status.row(align=True)
+        actions.operator_context = 'EXEC_DEFAULT'
+        check = actions.row(align=True)
+        check.enabled = len(picker._points) >= 2
+        check.operator(BR_OT_RoutePickAction.bl_idname, icon='CHECKMARK')
+        actions.operator(BR_OT_RoutePickAction.bl_idname, text=tr('Cancel Road Picking'),
+                         icon='X').cancel_picking = True
+        return
+    if context.mode != 'OBJECT' or _viewport(context)[1] is None:
+        layout.label(text=tr('Switch to Object Mode to check a road.' if context.mode != 'OBJECT'
+                             else 'Open a 3D viewport to check a road.'), icon='INFO')
     layout.prop(settings, 'show_parameters', text=tr('Character Limits'), emboss=False,
                 icon='TRIA_DOWN' if settings.show_parameters else 'TRIA_RIGHT')
     if settings.show_parameters:
@@ -612,28 +777,32 @@ def _clear_all(*_):
     _reports.clear()
 
 
-CLASSES = (BR_PG_RouteSettings, BR_OT_CheckRoute, BR_OT_PreviewRoadDetour, BR_OT_ApplyRoadDetour, BR_OT_AdjustRouteObstacle,
-           BR_OT_RecheckRoute, BR_OT_RouteReportAction)
+CLASSES = (BR_PG_RouteSettings, BR_OT_CheckRoute, BR_OT_RoutePickAction, BR_OT_PreviewRoadDetour,
+           BR_OT_ApplyRoadDetour, BR_OT_AdjustRouteObstacle, BR_OT_RecheckRoute, BR_OT_RouteReportAction)
 
 
 def register():
-    global _handler
+    global _handler, _hint_handler
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.blendrelay_route_settings = bpy.props.PointerProperty(type=BR_PG_RouteSettings)
     _handler = bpy.types.SpaceView3D.draw_handler_add(_draw_overlay, (), 'WINDOW', 'POST_VIEW')
+    _hint_handler = bpy.types.SpaceView3D.draw_handler_add(_draw_picker_hint, (), 'WINDOW', 'POST_PIXEL')
     for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.append(_clear_all)
 
 
 def unregister():
-    global _handler
+    global _handler, _hint_handler
     _clear_all()
     for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.remove(_clear_all)
     if _handler is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_handler, 'WINDOW')
         _handler = None
+    if _hint_handler is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_hint_handler, 'WINDOW')
+        _hint_handler = None
     del bpy.types.Scene.blendrelay_route_settings
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

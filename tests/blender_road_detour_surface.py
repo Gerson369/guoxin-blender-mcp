@@ -7,7 +7,7 @@ import bpy
 from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from blendrelay_blender import road_detour_surface as surface, route_probe
+from blendrelay_blender import road_detour_surface as surface, route_auto, route_probe
 
 
 def plane(name, vertices, faces, material=None):
@@ -29,6 +29,46 @@ def points(*positions):
     return tuple(Vector(position) for position in positions)
 
 
+def check_pinned_road(context, material):
+    mixed = plane('村道网 · 黄色与浅侧路', ((16, -2, 0), (18, -2, 0), (20, -2, 0),
+                  (16, 2, 0), (18, 2, 0), (20, 2, 0)), ((0, 1, 4, 3), (1, 2, 5, 4)))
+    mixed.data.materials.append(material)
+    mixed.data.materials.append(bpy.data.materials.new('支路 · 浅石'))
+    mixed.data.polygons[1].material_index = 1
+    old_patch = rectangle('Road detour strip', 16, 18, -1, 1, .04, material)
+    old_patch[surface.DETOUR_MARK] = True
+    old_patch.select_set(True)
+    context.view_layer.objects.active = old_patch
+    context.view_layer.update()
+    assert surface.recognize(context) is None
+    assert surface.recognize(context, source=old_patch) is None
+
+    down = Vector((0, 0, -1))
+    a = surface.pick(context, Vector((17, 0, 3)), down, 6)
+    assert a and a.source == mixed and a.material_index == 0 and abs(a.point.z) < 1e-6
+    b = surface.pick(context, Vector((19, 0, 3)), down, 6)
+    assert b and b.source == mixed and b.material_index == 1
+    assert surface.pick(context, Vector((19, 0, 3)), down, 6, source=a.source, material_index=a.material_index) is None
+
+    lane = surface.recognize(context, points((16.3, 0, 0), (17.8, 0, 0)), source=a.source,
+                             material_index=a.material_index)
+    assert lane and lane.pinned and lane.contains(a.point) and not lane.contains(b.point)
+    assert lane.bounds[1].x == 18.0
+    assert surface.recognize(context, (b.point,), source=a.source, material_index=a.material_index) is None
+    assert surface.recognize(context, (b.point,), source=old_patch) is None
+    try:
+        surface.prepare(context, lane, (a.point, b.point), width_m=.90, height_m=1.70, step_m=.25, slope_deg=35)
+    except ValueError as error:
+        assert 'reconnect' in str(error)
+    else:
+        raise AssertionError('The repair cannot reconnect to an unselected lane.')
+
+    roof = rectangle('屋面 · 挡住下方路面', 16, 18, -1, 1, .8)
+    context.view_layer.update()
+    assert surface.pick(context, Vector((17, 0, 3)), down, 6) is None
+    bpy.data.objects.remove(roof, do_unlink=True)
+
+
 def main():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     context = bpy.context
@@ -42,6 +82,13 @@ def main():
     line = points((-3, 0, .022), (3, 0, .022))
     check = route_probe.analyze(context, line)
     assert any(issue.obstacle == fence.name for issue in check.issues), check.issues
+    limits = dict(width_m=.80, height_m=1.70, step_m=.25, slope_deg=35)
+    assert route_auto.seed(context, limits), 'explicitly selecting the fence still checks its crossing'
+    fence.select_set(False)
+    road.select_set(True)
+    context.view_layer.objects.active = road
+    assert surface.recognize(context).source == road
+    assert route_auto.seed(context, limits) is None, 'selecting a road must not guess a crossing'
     detected = surface.recognize(context, line)
     assert detected and detected.source == road and detected.hit(line[0]).material_index == 0
     assert not detected.contains(Vector((0, 2.00, 0)))
@@ -92,6 +139,7 @@ def main():
     context.view_layer.update()
     detected = surface.recognize(context, points((10.2, 0, 0), (11.8, 0, 0)))
     assert detected and detected.source == mixed and not detected.contains(Vector((13, 0, 0)))
+    check_pinned_road(context, mat)
     print('BLENDRELAY_ROAD_DETOUR_SURFACE_PASSED')
 
 
