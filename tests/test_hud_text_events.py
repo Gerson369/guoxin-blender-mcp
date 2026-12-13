@@ -12,7 +12,7 @@ except ImportError:
 class HudTextEvents(unittest.TestCase):
     def setUp(self):
         self.saved = dict(hud.HUD_STATE)
-        hud.HUD_STATE.update(editor=hud.Editor(), typing=False, text_drag=None, text_region=None)
+        hud.HUD_STATE.update(prompt_editors={}, typing=False, text_drag=None, text_region=None, text_window=None)
         self.context = SimpleNamespace(scene=SimpleNamespace(blendrelay_codex_prompt='abcdef'),
                                        window_manager=SimpleNamespace(clipboard=''))
         self.bounds = {'prompt': (0, 0, 100, 70), 'prompt_clear': (85, 48, 14, 16),
@@ -26,10 +26,11 @@ class HudTextEvents(unittest.TestCase):
         hud.HUD_STATE.clear()
         hud.HUD_STATE.update(self.saved)
 
-    def event(self, kind, x=2, y=55, value='PRESS', ctrl=False, shift=False, text='', region=1):
+    def event(self, kind, x=2, y=55, value='PRESS', ctrl=False, shift=False, text='', region=1, oskey=False,
+              **callbacks):
         event = SimpleNamespace(type=kind, value=value, ctrl=ctrl, shift=shift,
-                                alt=False, oskey=False, unicode=text, ascii=text)
-        return hud._handle_prompt_event(self.context, event, self.bounds, x, y, region)
+                                alt=False, oskey=oskey, unicode=text, ascii=text)
+        return hud._handle_prompt_event(self.context, event, self.bounds, x, y, region, **callbacks)
 
     def focus(self):
         self.event('LEFTMOUSE')
@@ -55,6 +56,46 @@ class HudTextEvents(unittest.TestCase):
         self.event('Z', ctrl=True)
         self.assertEqual(self.context.scene.blendrelay_codex_prompt, 'aef')
 
+    def test_command_copy_preserves_chinese_multiline_draft_outside_field(self):
+        text = '地是布被顶起来的，\n看看旁边的河岸。'
+        self.context.scene.blendrelay_codex_prompt = text
+        self.focus()
+        self.event('A', oskey=True)
+        self.event('C', x=120, oskey=True)
+        self.assertEqual(self.context.window_manager.clipboard, text)
+        self.assertEqual(self.context.scene.blendrelay_codex_prompt, text)
+
+    def test_other_window_does_not_intercept_copy(self):
+        self.context.window = SimpleNamespace(as_pointer=lambda: 10)
+        self.focus()
+        self.event('A', oskey=True)
+        self.context.window = SimpleNamespace(as_pointer=lambda: 20)
+        self.assertIsNone(self.event('C', oskey=True))
+        self.assertEqual(self.context.window_manager.clipboard, '')
+
+    def test_other_editor_render_keeps_current_selection(self):
+        self.focus()
+        self.event('A', oskey=True)
+        another_scene = SimpleNamespace(blendrelay_codex_prompt='其他草稿')
+        hud._prompt_editor(another_scene, 2)
+        self.event('C', oskey=True)
+        self.assertEqual(self.context.window_manager.clipboard, 'abcdef')
+
+    def test_chat_shortcut_uses_chat_submit_and_does_not_overwrite_tab(self):
+        self.focus()
+        with patch.object(hud, '_submit_agent_prompt') as default:
+            submitted = []
+            self.event('RET', oskey=True, on_submit=submitted.append)
+            self.assertEqual(submitted, [self.context])
+            default.assert_not_called()
+
+        def use_suggestion():
+            self.context.scene.blendrelay_codex_prompt = '检查选中的模型'
+            return True
+
+        self.event('TAB', on_tab=use_suggestion)
+        self.assertEqual(self.context.scene.blendrelay_codex_prompt, '检查选中的模型')
+
     def test_enter_inserts_newline_ctrl_enter_submits(self):
         self.focus()
         self.event('RET')
@@ -79,7 +120,7 @@ class HudTextEvents(unittest.TestCase):
         text = '\n'.join(str(i) for i in range(20))
         self.context.scene.blendrelay_codex_prompt = text
         self.event('WHEELUPMOUSE')
-        self.assertEqual(hud.HUD_STATE['editor'].scroll, 14)
+        self.assertEqual(hud._prompt_editor(self.context.scene, 1).scroll, 14)
         self.assertEqual(self.context.scene.blendrelay_codex_prompt, text)
 
     def test_keyboard_in_other_viewport_does_not_edit_focused_prompt(self):

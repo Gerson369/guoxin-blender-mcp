@@ -34,8 +34,10 @@ STATE = {
     'handler': None,
     'native': None,
     'native_area': None,
+    'native_owner': None,
     'native_scene': None,
     'native_rect': None,
+    'native_visible': False,
     'native_menu': False,
     'bounds': {},        # region pointer -> hit boxes of the last draw
     'payload': {},       # click key -> data (suggestion text, text to copy)
@@ -44,7 +46,6 @@ STATE = {
     'rewrite_job': None,
     'queued_followup': None,
     'rewrite_originals': {},
-    'rewrite_scroll': 0,
     'text_selection': None,
     'followup_job': None,
     'followups': (),
@@ -645,6 +646,57 @@ def set_sidebar(window, area, show):
         space.show_region_ui = show
 
 
+def _composer_owner(window, area):
+    return (window.as_pointer(), window.screen.as_pointer(), area.as_pointer(), window.scene.as_pointer())
+
+
+def _composer_fits(width, height, scale):
+    return width >= MIN_WIDTH * scale and height >= 220 * scale
+
+
+def _canvas_width(area, region):
+    # The optional settings sidebar may overlap the canvas during animation.
+    return min([region.width, *(other.x - region.x for other in area.regions
+                               if other.type == 'UI' and other.width > 1
+                               and region.x < other.x < region.x + region.width)])
+
+
+def _composer_geometry(window, area, region, width, scale):
+    return (_composer_owner(window, area), region.as_pointer(), region.x, region.y,
+            width, region.height, window.width, window.height, scale)
+
+
+def _chat_bounds(context, area, region):
+    bounds = STATE['bounds'].get(region.as_pointer(), {})
+    geometry = _composer_geometry(context.window, area, region, _canvas_width(area, region), _ui_scale())
+    return bounds if bounds.get('geometry') == geometry else {}
+
+
+def draft_region(context):
+    """Locate the current window's focused Blender draft, even with the pointer elsewhere."""
+    window = getattr(context, 'window', None)
+    if not window or not hud.HUD_STATE['typing']:
+        return None
+    if hud.HUD_STATE.get('text_window') != window.as_pointer():
+        return None
+    key = hud.HUD_STATE.get('text_region')
+    for area in ai_areas(window.screen):
+        region = next((item for item in area.regions if item.type == 'WINDOW' and item.as_pointer() == key), None)
+        if region is None or (STATE['lightbox'] and STATE['lightbox'].get('region') == key):
+            continue
+        if STATE['native_visible'] and STATE['native_owner'] == _composer_owner(window, area):
+            continue
+        if _chat_bounds(context, area, region).get('prompt'):
+            return area, region
+    return None
+
+
+def _set_native_visible(visible):
+    if STATE['native_visible'] != visible and STATE['native']:
+        STATE['native'].set_visible(visible)
+        STATE['native_visible'] = visible
+
+
 def _close_native_composer():
     editor = STATE['native']
     if editor:
@@ -653,40 +705,60 @@ def _close_native_composer():
         except ReferenceError:
             pass
         editor.close()
-    STATE.update(native=None, native_area=None, native_scene=None, native_rect=None, native_menu=False)
+    STATE.update(native=None, native_area=None, native_owner=None, native_scene=None,
+                 native_rect=None, native_visible=False, native_menu=False)
 
 
 def _sync_native_composer(window_manager):
     if not native_composer.SUPPORTED:
         return
     windows = window_manager.windows
-    window = windows[0] if len(windows) == 1 else None
+    window = windows[0] if len(windows) == 1 else getattr(bpy.context, 'window', None)
     scale = _ui_scale()
     area = next((area for area in window.screen.areas if is_ai_area(area)
-                 and area.width >= MIN_WIDTH * scale and area.height >= 220 * scale), None) if window else None
-    cocoa = native_composer.window_content(window) if area else None
-    if cocoa is None:
+                 and _composer_fits(area.width, area.height, scale)), None) if window else None
+    if area is None:
         _close_native_composer()
+        return
+    owner = _composer_owner(window, area)
+    if STATE['native_owner'] != owner:
+        _close_native_composer()
+    others = tuple(other for other in windows if other != window)
+    cocoa = native_composer.window_content(window, other_windows=others) if others else native_composer.window_content(window)
+    if cocoa is None:
+        # AppKit may have no key window while another application has focus.
+        # Keep marked text in the same editor until Blender takes focus again.
+        _set_native_visible(False)
         return
     _, host, frame, sx, sy = cocoa
     editor = STATE['native']
-    if STATE['native_area'] != area.as_pointer() or STATE['native_scene'] != window.scene or not editor or editor.host != host:
+    if not editor or editor.host != host:
         _close_native_composer()
         scene = window.scene
         editor = native_composer.Composer(host, 16 * scale * sy, scene.blendrelay_codex_prompt,
                                           lambda: _use_followup(scene, 0))
-        STATE.update(native=editor, native_area=area.as_pointer(), native_scene=scene)
+        STATE.update(native=editor, native_area=area.as_pointer(), native_owner=owner, native_scene=scene)
+        editor.set_visible(False)
     editor.sync(window.scene)
+    region = next((region for region in area.regions if region.type == 'WINDOW'), None)
     rect = STATE['native_rect']
-    editor.set_visible(rect is not None and STATE['lightbox'] is None and not STATE['native_menu'])
-    if rect:
-        x, y, width, height = rect
+    valid = (region and rect and rect[0] == _composer_geometry(
+        window, area, region, _canvas_width(area, region), scale
+    ))
+    # A fallback draft already being edited must keep its caret and selection.
+    fallback_focused = (region and hud.HUD_STATE['typing']
+                        and hud.HUD_STATE.get('text_window') == window.as_pointer()
+                        and hud.HUD_STATE.get('text_region') == region.as_pointer())
+    visible = bool(valid and not fallback_focused and STATE['lightbox'] is None and not STATE['native_menu'])
+    if visible:
+        x, y, width, height = rect[1]
         if native_composer.call(host, 'isFlipped', native_composer.ct.c_bool):
             y = frame.height / sy - y - height
         editor.set_font(16 * scale * sy)
         editor.set_frame((x * sx, y * sy, width * sx, height * sy))
         if STATE['hover'] and editor.under_pointer():
             STATE['hover'] = None
+    _set_native_visible(visible)
 
 
 def _tick():
@@ -696,6 +768,7 @@ def _tick():
     found = False
     try:
         _sync_native_composer(bpy.context.window_manager)
+        scale = _ui_scale()
         for window in bpy.context.window_manager.windows:
             for area in window.screen.areas:
                 if not is_ai_area(area):
@@ -708,7 +781,7 @@ def _tick():
                     # The node tools have nothing to act on and would cover the chat header.
                     with bpy.context.temp_override(window=window, screen=window.screen, area=area):
                         space.show_region_toolbar = False
-                if area.as_pointer() == STATE['native_area']:
+                if _composer_fits(area.width, area.height, scale):
                     if space.show_region_header:
                         space.show_region_header = False
                 else:
@@ -1591,7 +1664,6 @@ def _request_rewrite(context):
     if (original := _rewrite_original(scene)) is not None:
         scene.blendrelay_codex_prompt = original
         STATE['rewrite_originals'].pop(scene.as_pointer(), None)
-        STATE['rewrite_scroll'] = 0
         tag_redraw()
         return
     draft = scene.blendrelay_codex_prompt
@@ -1650,34 +1722,9 @@ def _poll_rewrite(scene):
     elif result != draft:
         STATE['rewrite_originals'][scene.as_pointer()] = (scene, draft)
         scene.blendrelay_codex_prompt = result
-        STATE['rewrite_scroll'] = 0
     else:
         _flash(tr('Your draft is already clear.'))
     tag_redraw()
-
-
-def _draw_rewrite_preview(bounds, scene, x, width, room, scale, y, measure_only=False):
-    if _rewrite_original(scene) is None:
-        return 0
-    line_height = 17 * scale
-    rows = _wrap(scene.blendrelay_codex_prompt, width - 26 * scale, 12 * scale) or ['']
-    visible = min(len(rows), max(1, int(min(room * .27, 240 * scale) / line_height)))
-    height = (visible + 1) * line_height + 12 * scale
-    if measure_only:
-        return height
-    max_scroll = max(0, len(rows) - visible)
-    start = min(max_scroll, STATE['rewrite_scroll'])
-    STATE['rewrite_scroll'] = start
-    bounds['rewrite_preview'] = (x, y, width, height)
-    bounds['rewrite_scroll_max'] = max_scroll
-    _box(x, y, width, height, 8 * scale, SURFACE, BORDER)
-    title = tr('Optimized draft')
-    if max_scroll:
-        title += '  ' + tr('{first}–{last} / {total}', first=start + 1, last=start + visible, total=len(rows))
-    _text(title, x + 12 * scale, y + height - 16 * scale, 11 * scale, ACCENT)
-    for index, line in enumerate(rows[start:start + visible]):
-        _text(line, x + 12 * scale, y + height - (32 * scale + index * line_height), 12 * scale, TEXT)
-    return height
 
 
 def schedule_followups(scene, reply):
@@ -1776,18 +1823,13 @@ def _draw_followups(bounds, scene, x, width, y, s, room, measure_only=False):
     return height
 
 
-def _composer_color():
-    color = bpy.context.preferences.themes[0].user_interface.wcol_text.inner
-    return (color[0], color[1], color[2], 1.0)
-
-
 def _chat_lane(width, scale):
     lane = min(CHAT_WIDTH * scale, width - 2 * CHAT_INSET * scale)
     return (width - lane) / 2, lane
 
 
-def _draw_composer_options(bounds, scene, left, width, s, agent, running, floating=False):
-    y = (20 if floating else 8) * s
+def _draw_composer_options(bounds, scene, left, width, s, agent, running):
+    y = 20 * s
     right = left + width
     icon_size = 26 * s
     plus = (left, y, icon_size, icon_size)
@@ -1806,23 +1848,22 @@ def _draw_composer_options(bounds, scene, left, width, s, agent, running, floati
 
     x = camera[0] + icon_size + 10 * s
     _lines([(x - 5 * s, y + 5 * s), (x - 5 * s, y + 21 * s)], BORDER, s)
-    if floating:
-        send_box = (right - 66 * s, y, 66 * s, icon_size)
-        has_draft = bool(scene.blendrelay_codex_prompt.strip())
-        hot = _click(bounds, 'composer_send', send_box) if has_draft else False
-        color = (0.51, 0.79, 1.0, 1.0) if has_draft else SURFACE_HI
-        _box(*send_box, 8 * s, _alpha(color, 1 if hot else .88))
-        action = tr('Queue follow-up') if running else tr('Send')
-        ink = BG if has_draft else MUTED
-        bx, by, bw, bh = send_box
-        if running:
-            hud._draw_text_centered(action, *send_box, size=11 * s, color=ink)
-        else:
-            hud._draw_text_centered(action, bx, by, bw - 12 * s, bh, size=11.5 * s, color=ink)
-            tip = bx + bw - 14 * s
-            _lines([(tip - 3 * s, center_y), (tip, center_y + 3 * s), (tip + 3 * s, center_y)], ink, 1.4 * s)
-            _lines([(tip, center_y + 3 * s), (tip, center_y - 4 * s)], ink, 1.4 * s)
-        right -= 72 * s
+    send_box = (right - 66 * s, y, 66 * s, icon_size)
+    has_draft = bool(scene.blendrelay_codex_prompt.strip())
+    hot = _click(bounds, 'composer_send', send_box) if has_draft else False
+    color = (0.51, 0.79, 1.0, 1.0) if has_draft else SURFACE_HI
+    _box(*send_box, 8 * s, _alpha(color, 1 if hot else .88))
+    action = tr('Queue follow-up') if running else tr('Send')
+    ink = BG if has_draft else MUTED
+    bx, by, bw, bh = send_box
+    if running:
+        hud._draw_text_centered(action, *send_box, size=11 * s, color=ink)
+    else:
+        hud._draw_text_centered(action, bx, by, bw - 12 * s, bh, size=11.5 * s, color=ink)
+        tip = bx + bw - 14 * s
+        _lines([(tip - 3 * s, center_y), (tip, center_y + 3 * s), (tip + 3 * s, center_y)], ink, 1.4 * s)
+        _lines([(tip, center_y + 3 * s), (tip, center_y - 4 * s)], ink, 1.4 * s)
+    right -= 72 * s
     if running:
         stop_box = (right - icon_size, y, icon_size, icon_size)
         hot = _click(bounds, 'composer_stop', stop_box)
@@ -1871,7 +1912,7 @@ def _draw_composer_options(bounds, scene, left, width, s, agent, running, floati
     choices.append(('workflow', workflow))
     available = rewrite_box[0] - x - 6 * s
     if available < sum(max(56 * s, _measure(label, 11.5 * s) + 34 * s) for _, label in choices):
-        if floating and available < 60 * s:
+        if available < 60 * s:
             options = (x, y, icon_size, icon_size)
             hot = _click(bounds, 'composer_options', options)
             _box(*options, 8 * s, SURFACE_HI if hot else SURFACE)
@@ -1988,19 +2029,23 @@ def draw_editor():
     scene = context.scene
     from . import bridge_ui
     s = _ui_scale()
-    rw, rh = region.width, region.height
-    # With region overlap, an open sidebar covers the right edge of the canvas.
-    for other in context.area.regions:
-        if other.type == 'UI' and other.width > 1 and region.x < other.x < region.x + rw:
-            rw = other.x - region.x
-    bounds = {'click': {}, 'clip': set()}
+    rw, rh = _canvas_width(context.area, region), region.height
+    geometry = _composer_geometry(context.window, context.area, region, rw, s)
+    bounds = {'click': {}, 'clip': set(), 'geometry': geometry}
     key = region.as_pointer()
-    floating = STATE['native_area'] == context.area.as_pointer()
-    if floating:
-        STATE['native_rect'] = None
+    native_host = STATE['native_owner'] == geometry[0]
+    if native_host:
+        rect = STATE['native_rect']
+        if rect and rect[0] != geometry:
+            # Avoid briefly showing the old field over a resized or re-docked chat.
+            _set_native_visible(False)
+            STATE['native_rect'] = None
 
     _box(0, 0, region.width, rh, 0, BG)  # Cover the node editor's grid.
-    if rw < MIN_WIDTH * s or rh < 220 * s:
+    if not _composer_fits(rw, rh, s):
+        if native_host:
+            STATE['native_rect'] = None
+            _set_native_visible(False)
         STATE['bounds'][key] = bounds
         crowded = rw < region.width and region.width >= MIN_WIDTH * s and rh >= 220 * s
         label = tr('Hide sidebar')
@@ -2030,58 +2075,53 @@ def draw_editor():
 
     # The transcript extends to the bottom of the editor. End padding lets the
     # newest reply clear the floating draft without limiting the scroll viewport.
-    panel_bottom = 10 * s if floating else 0
-    compact = floating and rh < 335 * s
+    panel_bottom = 10 * s
+    compact = rh < 335 * s
     input_height = (28 if rh < 255 * s else 42 if compact else 86) * s
     input_bottom = 56 * s
-    field_top = input_bottom + input_height if floating else COMPOSER_TOOLBAR_HEIGHT * s
-    attachment_y = field_top + 2 * s if floating else None
+    field_top = input_bottom + input_height
+    attachment_y = field_top + 2 * s
     attachment_top = _draw_chat_attachments(bounds, scene, x, width, s, True, start=attachment_y, compact=compact)
     draft_top = max(field_top, attachment_top) + 8 * s
-    preview_y = draft_top + 6 * s
-    preview_h = 0 if floating else _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y, measure_only=True)
-    queue_y = preview_y + preview_h
+    queue_y = draft_top + 6 * s
     queue_height = _draw_queue_notice(bounds, scene, x, queue_y, width, s, measure_only=True)
     suggestions_y = queue_y + queue_height
     suggestions_room = rh - header_h - suggestions_y - 24 * s
     suggestions_h = _draw_followups(bounds, scene, x, width, suggestions_y, s, suggestions_room, measure_only=True)
     covered_top = suggestions_y + suggestions_h + 4 * s
     conv_top = rh - header_h
-    conv_bottom = 0 if floating else min(covered_top, conv_top - 12 * s)
-    end_padding = covered_top if floating else 0
-    bounds['conv'] = (0, conv_bottom, rw, conv_top - conv_bottom)
+    bounds['conv'] = (0, 0, rw, conv_top)
     if activity() or running:
-        _draw_conversation(bounds, x, width, conv_bottom, conv_top, s, running, agent, end_padding)
+        _draw_conversation(bounds, x, width, 0, conv_top, s, running, agent, covered_top)
     else:
         _draw_welcome(bounds, x, width, min(covered_top, conv_top - 12 * s), conv_top, s, agent)
     _box(0, conv_top, region.width, header_h, 0, BG)
 
-    if floating:
-        card = (x - 8 * s, panel_bottom, width + 16 * s, draft_top - panel_bottom)
-        bounds['composer_card'] = card
-        if preview_h or queue_height or suggestions_h:
-            bounds['composer_supplement'] = (x - 8 * s, preview_y - 4 * s, width + 16 * s, covered_top - preview_y + 4 * s)
-            _box(*bounds['composer_supplement'], 10 * s, BG)
-        _box(card[0] - 1 * s, card[1] - 3 * s, card[2] + 2 * s, card[3], 16 * s, (0, 0, 0, .30))
-        _box(*card, 15 * s, COMPOSER_PANEL, BORDER)
-        _lines([(x, 52 * s), (x + width, 52 * s)], _alpha(BORDER, .7), s)
-        field = (x + 3 * s, input_bottom, width - 6 * s, input_height)
-        STATE['native_rect'] = (region.x + field[0], region.y + field[1], field[2], field[3])
-        draft = scene.blendrelay_codex_prompt
+    card = (x - 8 * s, panel_bottom, width + 16 * s, draft_top - panel_bottom)
+    bounds['composer_card'] = card
+    if queue_height or suggestions_h:
+        bounds['composer_supplement'] = (x - 8 * s, queue_y - 4 * s, width + 16 * s, covered_top - queue_y + 4 * s)
+        _box(*bounds['composer_supplement'], 10 * s, BG)
+    _box(card[0] - 1 * s, card[1] - 3 * s, card[2] + 2 * s, card[3], 16 * s, (0, 0, 0, .30))
+    _box(*card, 15 * s, COMPOSER_PANEL, BORDER)
+    _lines([(x, 52 * s), (x + width, 52 * s)], _alpha(BORDER, .7), s)
+    field = (x + 3 * s, input_bottom, width - 6 * s, input_height)
+    bounds['composer_field'] = field
+    if native_host:
+        STATE['native_rect'] = (geometry, (region.x + field[0], region.y + field[1], field[2], field[3]))
+    placeholder = (STATE['followups'][0] if _suggestion_visible(scene) else
+                   tr('Write a follow-up…' if running else 'Describe what you want to see…'))
+    if native_host and STATE['native_visible']:
         editor = STATE['native']
-        if not draft and not editor.marked() and not editor.current():
-            hint = (STATE['followups'][0] if _suggestion_visible(scene) else
-                    tr('Write a follow-up…' if running else 'Describe what you want to see…'))
-            _text(_fit(hint, field[2], 15 * s), field[0], field_top - 21 * s, 15 * s, FAINT)
+        if not scene.blendrelay_codex_prompt and not editor.marked() and not editor.current():
+            _text(_fit(placeholder, field[2], 15 * s), field[0], field_top - 21 * s, 15 * s, FAINT)
     else:
-        _box(0, 0, region.width, conv_bottom, 0, BG)
-        _box(x - 8 * s, -8 * s, width + 16 * s, conv_bottom + 8 * s, 10 * s, _composer_color(), BORDER)
+        bounds['prompt'] = field
+        hud._draw_prompt_editor(scene, bounds, *field, s, region, placeholder=placeholder, hint='', compact=True)
 
     _draw_header(bounds, rw, rh, header_h, s, running, online)
-    _draw_composer_options(bounds, scene, x, width, s, agent, running, floating=floating)
+    _draw_composer_options(bounds, scene, x, width, s, agent, running)
     _draw_chat_attachments(bounds, scene, x, width, s, start=attachment_y, compact=compact)
-    if preview_h:
-        _draw_rewrite_preview(bounds, scene, x, width, rh, s, preview_y)
     _draw_queue_notice(bounds, scene, x, queue_y, width, s)
     _draw_followups(bounds, scene, x, width, suggestions_y, s, suggestions_room)
 
@@ -2267,14 +2307,16 @@ def draw_prompt_field(layout, context, *, attachment=False):
 
 def _draw_chat_header(self, context):
     if is_ai_space(context.space_data):
-        draw_prompt_field(self.layout, context)
+        if not _composer_fits(context.area.width, context.area.height, _ui_scale()):
+            draw_prompt_field(self.layout, context)
     else:
         _original_node_header(self, context)
 
 
 def _draw_header_send():
     context = bpy.context
-    if not is_ai_space(context.space_data):
+    if (not is_ai_space(context.space_data)
+            or _composer_fits(context.area.width, context.area.height, _ui_scale())):
         return
     draw_send_button(context.region)
 
@@ -2375,6 +2417,8 @@ def handle_header_event(context, event):
         return False
     for area in context.screen.areas:
         if is_ai_area(area):
+            if _composer_fits(area.width, area.height, _ui_scale()):
+                continue  # A hidden header's old rectangle can survive the layout transition.
             region_type = 'HEADER'
         elif area.type == 'VIEW_3D' and hud.viewport_input_enabled(context, area):
             region_type = 'TOOL_HEADER'
@@ -2439,12 +2483,12 @@ def _send_after_native_edit(window, scene, stop):
 
 def _activate(context, area, region, key):
     name, _, argument = key.partition(':')
-    editor = STATE['native']
+    editor = STATE['native'] if STATE['native_owner'] == _composer_owner(context.window, area) else None
     if editor and name in {'agent', 'model', 'workflow', 'composer_options', 'followup_menu',
                            'capture_viewport', 'attach', 'scene_refs', 'dock_grip', 'more', 'history'}:
         editor.sync(context.scene)
         STATE['native_menu'] = True
-        editor.set_visible(False)
+        _set_native_visible(False)
     payload = STATE['payload'].get(key)
     if name == 'followup':
         _use_followup(context.scene, int(argument))
@@ -2471,14 +2515,12 @@ def _activate(context, area, region, key):
             _flash(tr('Follow-up kept in your draft.'))
             tag_redraw()
     elif name == 'composer_send':
-        editor = STATE['native']
         if editor and STATE['native_scene'] == context.scene:
             if editor.marked():
                 return
             editor.sync(context.scene)
         _send_after_native_edit(context.window, context.scene, False)
     elif name == 'rewrite':
-        editor = STATE['native']
         if editor and STATE['native_scene'] == context.scene:
             if editor.marked():
                 return
@@ -2610,6 +2652,22 @@ def _message_copy_menu(context, area, region, message):
         context.window_manager.popup_menu(draw)
 
 
+def _draft_copy_menu(context, area, region):
+    editor = hud._prompt_editor(context.scene, region.as_pointer())
+    selected = editor.selected_text
+    draft = editor.text
+    if not draft:
+        return
+
+    def draw(menu, _context):
+        if selected:
+            menu.layout.operator(BR_OT_CopyFeedback.bl_idname, text=tr('Copy selection')).text = selected
+        menu.layout.operator(BR_OT_CopyFeedback.bl_idname, text=tr('Copy draft')).text = draft
+
+    with context.temp_override(area=area, region=region):
+        context.window_manager.popup_menu(draw)
+
+
 class BR_OT_UseFollowup(bpy.types.Operator):
     bl_idname = 'blendrelay.use_followup'
     bl_label = 'Use suggested next step'
@@ -2683,7 +2741,7 @@ def _lightbox_event(context, event, area, region, bounds, inside):
 
 
 def handle_event(context, event, area, region, rx, ry):
-    bounds = STATE['bounds'].get(region.as_pointer(), {})
+    bounds = _chat_bounds(context, area, region)
     s = _ui_scale()
     if STATE['native_menu']:
         STATE['native_menu'] = False
@@ -2707,9 +2765,24 @@ def handle_event(context, event, area, region, rx, ry):
         area.tag_redraw()
         return {'RUNNING_MODAL'}
 
-    hud._prompt_pointer(context, False)
-    # The native input field handles text and IME; over the chat canvas the
-    # paste shortcut can still attach a clipboard image.
+    over_draft = inside(bounds.get('prompt'))
+    if event.type in ('MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'):
+        hud._prompt_pointer(context, over_draft)
+    if over_draft and event.type == 'RIGHTMOUSE' and event.value == 'RELEASE':
+        _draft_copy_menu(context, area, region)
+        return {'RUNNING_MODAL'}
+    if bounds.get('prompt'):
+        consumed = hud._handle_prompt_event(
+            context, event, bounds, rx, ry, region.as_pointer(),
+            on_submit=lambda ctx: _send_after_native_edit(ctx.window, ctx.scene, False),
+            on_tab=lambda: _use_followup(context.scene, 0),
+        )
+        if consumed is not None:
+            STATE['text_selection'] = None
+            area.tag_redraw()
+            return consumed
+
+    # A paste outside the draft can still attach a clipboard image.
     if (event.value == 'PRESS' and event.type == 'V' and not event.alt
             and (event.ctrl or getattr(event, 'oskey', False))
             and not context.window_manager.clipboard):
@@ -2764,11 +2837,6 @@ def handle_event(context, event, area, region, rx, ry):
         area.tag_redraw()
         return {'RUNNING_MODAL'}
 
-    if event.type in ('WHEELUPMOUSE', 'WHEELDOWNMOUSE') and inside(bounds.get('rewrite_preview')):
-        delta = 3 if event.type == 'WHEELDOWNMOUSE' else -3
-        STATE['rewrite_scroll'] = max(0, min(bounds['rewrite_scroll_max'], STATE['rewrite_scroll'] + delta))
-        area.tag_redraw()
-        return {'RUNNING_MODAL'}
     if event.type in ('WHEELUPMOUSE', 'WHEELDOWNMOUSE'):
         STATE['scroll'] += (60 if event.type == 'WHEELUPMOUSE' else -60) * s
         area.tag_redraw()

@@ -25,6 +25,10 @@ class Size(ct.Structure):
     _fields_ = [(name, ct.c_double) for name in ('width', 'height')]
 
 
+class Range(ct.Structure):
+    _fields_ = [(name, ct.c_ulong) for name in ('location', 'length')]
+
+
 Pointer = ct.c_void_p
 SUPPORTED = sys.platform == 'darwin'
 if SUPPORTED:
@@ -61,12 +65,12 @@ def cls(name):
     return _objc.objc_getClass(name.encode('ascii'))
 
 
-def rectangle(view, name):
+def rectangle(view, name, types=(), *args):
     if platform.machine() != 'x86_64':
-        return call(view, name, Rect)
+        return call(view, name, Rect, types, *args)
     frame = Rect()
-    signature = ct.CFUNCTYPE(None, ct.POINTER(Rect), Pointer, Pointer)
-    signature(('objc_msgSend_stret', _objc))(ct.byref(frame), view, selector(name))
+    signature = ct.CFUNCTYPE(None, ct.POINTER(Rect), Pointer, Pointer, *types)
+    signature(('objc_msgSend_stret', _objc))(ct.byref(frame), view, selector(name), *args)
     return frame
 
 
@@ -80,15 +84,44 @@ def color(r, g, b):
                 (ct.c_double,) * 4, r, g, b, 1.0)
 
 
-def window_content(window):
+def _matches_window(native, window, other_windows):
+    if len(other_windows) == 0:
+        return True
+    expected = (window.x, window.y, window.width, window.height)
+    for other in other_windows:
+        other_geometry = (other.x, other.y, other.width, other.height)
+        if all(abs(left - right) <= 2 for left, right in zip(expected, other_geometry)):
+            return False
+    screens = call(cls('NSScreen'), 'screens')
+    primary = call(screens, 'firstObject')
+    if not primary:
+        return False
+    screen = rectangle(primary, 'visibleFrame')
+    content = rectangle(native, 'contentRectForFrameRect:', (Rect,), rectangle(native, 'frame'))
+    # GHOST measures client bounds relative to the visible primary screen,
+    # whose content height Blender uses to convert the origin back to bottom-left.
+    style = call(native, 'styleMask', ct.c_ulong)
+    content_screen = rectangle(cls('NSWindow'), 'contentRectForFrameRect:styleMask:',
+                               (Rect, ct.c_ulong), screen, style)
+    desktop = rectangle(cls('NSWindow'), 'contentRectForFrameRect:styleMask:',
+                         (Rect, ct.c_ulong), screen, 7)  # Titled, closable, miniaturizable.
+    top = content_screen.y + content_screen.height - content.y - content.height
+    actual = (content.x, desktop.height - top - content.height, content.width, content.height)
+    return all(abs(left - right) <= 2 for left, right in zip(expected, actual))
+
+
+def window_content(window, *, other_windows=()):
     if not SUPPORTED or not call(cls('NSThread'), 'isMainThread', ct.c_bool):
         return None
     app = call(cls('NSApplication'), 'sharedApplication')
-    native = call(app, 'mainWindow') or call(app, 'keyWindow')
-    if not native:
+    native = call(app, 'keyWindow')
+    if not native and not other_windows:
+        native = call(app, 'mainWindow')
+    blender_window = cls('BlenderWindow')
+    if not native or (blender_window and not call(native, 'isKindOfClass:', ct.c_bool, (Pointer,), blender_window)):
         return None
     view = call(native, 'contentView')
-    if not view:
+    if not view or not _matches_window(native, window, other_windows):
         return None
     frame = rectangle(view, 'bounds')
     if not window.width or not window.height or frame.width <= 0 or frame.height <= 0:
@@ -97,6 +130,73 @@ def window_content(window):
     if abs(sx - sy) > .035 or not .45 < sx < 2.1:
         return None
     return native, view, frame, sx, sy
+
+
+_editors = {}
+_key_monitor = None
+_KEY_DOWN_MASK = 1 << 10
+_SHIFT = 1 << 17
+_CONTROL = 1 << 18
+_OPTION = 1 << 19
+_COMMAND = 1 << 20
+
+
+class _BlockDescriptor(ct.Structure):
+    _fields_ = [('reserved', ct.c_ulong), ('size', ct.c_ulong), ('signature', ct.c_char_p)]
+
+
+class _Block(ct.Structure):
+    _fields_ = [('isa', Pointer), ('flags', ct.c_int), ('reserved', ct.c_int),
+                ('invoke', Pointer), ('descriptor', ct.POINTER(_BlockDescriptor))]
+
+
+@lru_cache(maxsize=1)
+def _key_monitor_block():
+    # AppKit requires a global Objective-C block. Keep its Python callback and
+    # descriptor alive alongside the block for as long as the module lives.
+    @ct.CFUNCTYPE(Pointer, Pointer, Pointer)
+    def handle(_block, event):
+        try:
+            modifiers = call(event, 'modifierFlags', ct.c_ulong)
+            if modifiers & _COMMAND and not modifiers & (_CONTROL | _OPTION):
+                window = call(event, 'window')
+                owner = _editors.get(call(window, 'firstResponder')) if window else None
+                if owner:
+                    characters = call(event, 'charactersIgnoringModifiers')
+                    key = call(characters, 'UTF8String', ct.c_char_p) if characters else None
+                    if key and owner.edit_shortcut(key.decode('utf-8').upper(), shift=bool(modifiers & _SHIFT)):
+                        return None
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            pass  # Leave AppKit and Blender to dispatch any event we cannot handle.
+        return event
+
+    system = ct.CDLL('/usr/lib/libSystem.B.dylib')
+    isa = ct.addressof(Pointer.in_dll(system, '_NSConcreteGlobalBlock'))
+    descriptor = _BlockDescriptor(0, ct.sizeof(_Block), b'@@?@')
+    block = _Block(isa, (1 << 28) | (1 << 30), 0, ct.cast(handle, Pointer), ct.pointer(descriptor))
+    return block, handle
+
+
+def _register_shortcuts(composer):
+    global _key_monitor
+    _editors[composer.editor] = composer
+    if _key_monitor is None:
+        try:
+            block, _handler = _key_monitor_block()
+            _key_monitor = call(cls('NSEvent'), 'addLocalMonitorForEventsMatchingMask:handler:', Pointer,
+                                (ct.c_ulong, Pointer), _KEY_DOWN_MASK, ct.addressof(block))
+        except (AttributeError, OSError, ValueError):
+            # Standard NSTextView actions still work, and Blender can forward
+            # shortcuts when an AppKit monitor is unavailable.
+            pass
+
+
+def _unregister_shortcuts(composer):
+    global _key_monitor
+    _editors.pop(composer.editor, None)
+    if not _editors and _key_monitor:
+        send(cls('NSEvent'), 'removeMonitor:', Pointer, _key_monitor)
+        _key_monitor = None
 
 
 _tab_handlers = {}
@@ -170,6 +270,7 @@ class Composer:
         self.frame = None
         self.last = ''
         self.set_text(draft)
+        _register_shortcuts(self)
 
     def set_font(self, size):
         if size != self.font_size:
@@ -198,6 +299,52 @@ class Composer:
     def current(self):
         return call(call(self.editor, 'string'), 'UTF8String', ct.c_char_p).decode('utf-8')
 
+    def focused(self):
+        window = call(self.scroll, 'window') if self.scroll else None
+        return bool(window and call(window, 'isKeyWindow', ct.c_bool)
+                    and call(window, 'firstResponder') == self.editor
+                    and not call(self.editor, 'isHiddenOrHasHiddenAncestor', ct.c_bool))
+
+    def selected_text(self):
+        if not self.editor:
+            return ''
+        span = call(self.editor, 'selectedRange', Range)
+        value = call(self.editor, 'string')
+        if not span.length or span.location + span.length > call(value, 'length', ct.c_ulong):
+            return ''
+        selection = call(value, 'substringWithRange:', Pointer, (Range,), span)
+        return (call(selection, 'UTF8String', ct.c_char_p) or b'').decode('utf-8')
+
+    def select_all(self):
+        if self.editor and not self.marked():
+            send(self.editor, 'selectAll:', Pointer, None)
+            return True
+        return False
+
+    def copy(self):
+        if self.editor and not self.marked() and self.selected_text():
+            send(self.editor, 'copy:', Pointer, None)
+            return True
+        return False
+
+    def edit_shortcut(self, key, *, shift=False):
+        """Handle standard clipboard shortcuts only for this focused text view."""
+        if shift or key not in ('A', 'C', 'X', 'V') or not self.focused() or self.marked():
+            return False
+        if key == 'A':
+            return self.select_all()
+        if key == 'C':
+            return self.copy()
+        if key == 'X' and self.selected_text():
+            send(self.editor, 'cut:', Pointer, None)
+            return True
+        if key == 'V':
+            pasteboard = call(cls('NSPasteboard'), 'generalPasteboard')
+            if call(pasteboard, 'stringForType:', Pointer, (Pointer,), string('public.utf8-plain-text')):
+                send(self.editor, 'pasteAsPlainText:', Pointer, None)
+                return True
+        return False
+
     def sync(self, scene):
         if self.marked():
             return
@@ -221,6 +368,9 @@ class Composer:
         return left <= pointer.x <= left + width and bottom <= pointer.y <= bottom + height
 
     def close(self):
+        if not self.editor:
+            return
+        _unregister_shortcuts(self)
         window = call(self.scroll, 'window')
         if window and call(window, 'firstResponder') == self.editor:
             call(window, 'makeFirstResponder:', ct.c_bool, (Pointer,), None)
@@ -230,3 +380,4 @@ class Composer:
         call(self.scroll, 'removeFromSuperview', None)
         call(self.editor, 'release', None)
         call(self.scroll, 'release', None)
+        self.editor = self.scroll = self.delegate = None

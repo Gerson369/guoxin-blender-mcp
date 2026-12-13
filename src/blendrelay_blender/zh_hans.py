@@ -500,6 +500,7 @@ MESSAGES.update({
     "Copy message": "复制消息",
     "Chat options": "选项",
     "Copy selection": "复制选中的文字",
+    "Copy draft": "复制整段草稿",
     "Game Asset": "游戏资产",
     "Organize as Game Asset": "一键整理为游戏资产",
     "Find an assembly from the selected part and place its root at the foundation": "识别选中零件所在的建筑，把根节点放到地基中心",

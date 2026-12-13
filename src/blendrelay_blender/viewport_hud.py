@@ -20,13 +20,14 @@ from .prompt_editor import Editor
 
 HUD_STATE = {
     'handler': None,
-    'modal_active': False,
+    'modal_windows': {},
     'hover': None,
     'typing': False,
-    'editor': Editor(),
+    'prompt_editors': {},
     'text_region': None,
+    'text_window': None,
     'text_drag': None,
-    'text_pointer': False,
+    'text_pointer': None,
     'region_bounds': {},
     'dragging': None,
     'drag_start_mouse': (0, 0),
@@ -241,8 +242,10 @@ def _prompt_measure(text, size):
     return blf.dimensions(0, text.replace('\t', '    '))[0]
 
 
-def _prompt_editor(scene):
-    editor = HUD_STATE['editor']
+def _prompt_editor(scene, region_key):
+    editor = HUD_STATE['prompt_editors'].get(region_key)
+    if editor is None:
+        editor = HUD_STATE['prompt_editors'][region_key] = Editor()
     identity = scene.as_pointer() if hasattr(scene, 'as_pointer') else id(scene)
     editor.sync(getattr(scene, 'blendrelay_codex_prompt', ''), identity)
     return editor
@@ -257,17 +260,19 @@ def _prompt_geometry(editor, geometry):
 
 def _draw_prompt_editor(scene, bounds, x, y, width, height, scale, region,
                         placeholder='Describe what you want to create or change…',
-                        hint='Enter for a new line · Ctrl+Enter to run'):
-    editor = _prompt_editor(scene)
-    size = 13 * scale
-    line_height = max(16 * scale, max(9, int(size)) + 3 * scale)
-    geometry = dict(x=x + 12 * scale, top=y + height - 22 * scale,
-                    width=max(1, width - 48 * scale), size=size, line_height=line_height,
-                    visible=max(1, int((height - 20 * scale) / line_height)),
-                    bottom=y + 6 * scale, region=region.as_pointer())
+                        hint='Enter for a new line · Ctrl+Enter to run', compact=False):
+    region_key = region.as_pointer()
+    editor = _prompt_editor(scene, region_key)
+    size = (15 if compact else 13) * scale
+    line_height = max((18 if compact else 16) * scale, max(9, int(size)) + 3 * scale)
+    inset, top, right, bottom = (3, 17, 15, 3) if compact else (12, 22, 48, 6)
+    geometry = dict(x=x + inset * scale, top=y + height - top * scale,
+                    width=max(1, width - right * scale), size=size, line_height=line_height,
+                    visible=max(1, int((height - (8 if compact else 20) * scale) / line_height)),
+                    bottom=y + bottom * scale, region=region_key)
     bounds['prompt_editor'] = geometry
     measure = _prompt_geometry(editor, geometry)
-    focused = HUD_STATE['typing'] and HUD_STATE.get('text_region') == region.as_pointer()
+    focused = HUD_STATE['typing'] and HUD_STATE['text_region'] == region_key
     if not editor.text and not focused:
         _draw_text(tr(placeholder), geometry['x'], geometry['top'], size=size, color=(.42, .48, .58, 1))
         if hint:
@@ -304,7 +309,7 @@ def _draw_prompt_editor(scene, bounds, x, y, width, height, scale, region,
         blf.disable(0, blf.CLIPPING)
     if len(editor.lines) > editor.visible:
         track_x, track_y = x + width - 11 * scale, y + 8 * scale
-        track_h = max(8 * scale, height - 38 * scale)
+        track_h = max(8 * scale, height - (16 if compact else 38) * scale)
         thumb_h = max(8 * scale, track_h * editor.visible / len(editor.lines))
         thumb_y = track_y + (track_h - thumb_h) * (1 - editor.scroll / (len(editor.lines) - editor.visible))
         bounds['prompt_scrollbar'] = (track_x - 4 * scale, track_y, 12 * scale, track_h)
@@ -315,7 +320,7 @@ def _draw_prompt_editor(scene, bounds, x, y, width, height, scale, region,
                           fill_color=(.15, .7, .82, .9))
 
 
-def _handle_prompt_event(context, event, bounds, rx, ry, region_key):
+def _handle_prompt_event(context, event, bounds, rx, ry, region_key, *, on_submit=None, on_tab=None):
     """Return a modal result when the editor consumes an event, else None."""
     def inside(rect):
         return bool(rect) and rect[0] <= rx <= rect[0] + rect[2] and rect[1] <= ry <= rect[1] + rect[3]
@@ -323,9 +328,15 @@ def _handle_prompt_event(context, event, bounds, rx, ry, region_key):
     geometry = bounds.get('prompt_editor')
     if not geometry:
         return None
-    editor = _prompt_editor(context.scene)
+    window = getattr(context, 'window', None)
+    window_key = window.as_pointer() if window is not None else None
+    focused = (HUD_STATE['typing'] and HUD_STATE['text_region'] == region_key
+               and HUD_STATE['text_window'] == window_key)
+    over_prompt = inside(bounds.get('prompt'))
+    if not focused and not over_prompt:
+        return None
+    editor = _prompt_editor(context.scene, region_key)
     measure = _prompt_geometry(editor, geometry)
-    focused = HUD_STATE['typing'] and HUD_STATE.get('text_region') == region_key
     pressed = event.value == 'PRESS'
     altgr = event.ctrl and getattr(event, 'alt', False) and bool(getattr(event, 'unicode', ''))
     command = (event.ctrl or getattr(event, 'oskey', False)) and not altgr
@@ -349,7 +360,7 @@ def _handle_prompt_event(context, event, bounds, rx, ry, region_key):
     if event.type in ('WHEELUPMOUSE', 'WHEELDOWNMOUSE') and inside(bounds.get('prompt')) and not command:
         editor.scroll_by(-3 if event.type == 'WHEELUPMOUSE' else 3)
         return {'RUNNING_MODAL'}
-    if event.type == 'LEFTMOUSE' and event.value == 'RELEASE' and HUD_STATE.get('text_drag'):
+    if event.type == 'LEFTMOUSE' and event.value == 'RELEASE' and HUD_STATE['text_drag'] and focused:
         HUD_STATE['text_drag'] = None
         return {'RUNNING_MODAL'}
     if event.type in ('MOUSEMOVE', 'INBETWEEN_MOUSEMOVE') and HUD_STATE.get('text_drag') and focused:
@@ -364,9 +375,10 @@ def _handle_prompt_event(context, event, bounds, rx, ry, region_key):
             editor.place(position, extend=True)
             editor.row_hint = max(0, min(len(editor.lines) - 1, row))
         return changed()
-    if event.type == 'LEFTMOUSE' and event.value in ('PRESS', 'DOUBLE_CLICK') and inside(bounds.get('prompt')):
+    if event.type == 'LEFTMOUSE' and event.value in ('PRESS', 'DOUBLE_CLICK') and over_prompt:
         HUD_STATE['typing'] = True
         HUD_STATE['text_region'] = region_key
+        HUD_STATE['text_window'] = window_key
         if inside(bounds.get('prompt_clear')):
             editor.select_all()
             editor.replace('')
@@ -383,21 +395,19 @@ def _handle_prompt_event(context, event, bounds, rx, ry, region_key):
                 editor.row_hint = max(0, min(len(editor.lines) - 1, row))
             HUD_STATE['text_drag'] = 'select'
         return changed()
-    if focused and event.type in ('LEFTMOUSE', 'RIGHTMOUSE') and pressed and not inside(bounds.get('prompt')):
-        HUD_STATE['typing'] = False
-        HUD_STATE['text_drag'] = None
+    if focused and event.type in ('LEFTMOUSE', 'RIGHTMOUSE') and pressed and not over_prompt:
+        clear_prompt_focus()
         return None
     if not focused:
         return None
     if not pressed:
         return None
     if event.type == 'ESC':
-        HUD_STATE['typing'] = False
-        HUD_STATE['text_drag'] = None
+        clear_prompt_focus()
         return {'RUNNING_MODAL'}
     if event.type == 'TAB':
-        HUD_STATE['typing'] = False
-        HUD_STATE['text_drag'] = None
+        if not (on_tab and on_tab()):
+            clear_prompt_focus()
         return {'RUNNING_MODAL'}
     if command and event.type == 'A':
         editor.select_all()
@@ -431,7 +441,7 @@ def _handle_prompt_event(context, event, bounds, rx, ry, region_key):
         editor.delete(backward=event.type != 'DEL', word=command)
     elif event.type in ('RET', 'NUMPAD_ENTER'):
         if command:
-            _submit_agent_prompt(context)
+            (on_submit or _submit_agent_prompt)(context)
             return {'RUNNING_MODAL'}
         editor.replace('\n')
     elif not command and (not getattr(event, 'alt', False) or altgr):
@@ -440,18 +450,31 @@ def _handle_prompt_event(context, event, bounds, rx, ry, region_key):
             text = ' '
         if text and all(ord(character) >= 32 for character in text):
             editor.replace(text, kind='typing')
+        else:
+            return None
+    else:
+        return None
     return changed()
+
+
+def clear_prompt_focus():
+    HUD_STATE.update(typing=False, text_drag=None, text_region=None, text_window=None)
 
 
 def _prompt_pointer(context, active):
     window = getattr(context, 'window', None)
-    if not window or active == HUD_STATE.get('text_pointer', False):
+    requested = window if active else None
+    previous = HUD_STATE['text_pointer']
+    if requested == previous:
         return
-    if active:
-        window.cursor_modal_set('TEXT')
-    else:
-        window.cursor_modal_restore()
-    HUD_STATE['text_pointer'] = active
+    if previous is not None:
+        try:
+            previous.cursor_modal_restore()
+        except ReferenceError:
+            pass
+    if requested is not None:
+        requested.cursor_modal_set('TEXT')
+    HUD_STATE['text_pointer'] = requested
 
 
 def _prompt_caret_tick():
@@ -810,6 +833,11 @@ def draw_viewport_hud():
 
 # ── Interactive Modal Controller ────────────────────────────────────────────
 
+_DRAFT_KEYS = {'BACK_SPACE', 'BACKSPACE', 'DEL', 'RET', 'NUMPAD_ENTER', 'TAB', 'ESC',
+               'LEFT_ARROW', 'RIGHT_ARROW', 'UP_ARROW', 'DOWN_ARROW', 'HOME', 'END',
+               'PAGE_UP', 'PAGE_DOWN', 'SPACE'}
+
+
 class AF_OT_ViewportHUDModal(bpy.types.Operator):
     tr("""Interactive controller for the BlendRelay 3D Viewport floating AI command bar.""")
     bl_idname = 'blendrelay.viewport_hud_modal'
@@ -817,24 +845,39 @@ class AF_OT_ViewportHUDModal(bpy.types.Operator):
 
     def modal(self, context, event):
         from . import ai_editor
+        windows = HUD_STATE['modal_windows']
+        if not context.window or windows.get(self._owner) is not self._token:
+            return {'CANCELLED'}
         scene = getattr(context, 'scene', None)
         hud_shown = bool(scene and getattr(scene, 'blendrelay_show_viewport_hud', False))
-        # The same modal serves the viewport HUD and the BlendRelay AI editor.
-        if not scene or not (hud_shown or ai_editor.any_open(context)):
-            HUD_STATE['modal_active'] = False
-            HUD_STATE['typing'] = False
-            HUD_STATE['dragging'] = None
-            HUD_STATE['text_drag'] = None
-            _prompt_pointer(context, False)
+        if not scene or not (hud_shown or any(ai_editor.ai_areas(context.window.screen))):
+            windows.pop(self._owner, None)
+            if HUD_STATE['text_window'] == self._owner:
+                clear_prompt_focus()
+            if HUD_STATE['text_pointer'] == context.window:
+                _prompt_pointer(context, False)
             return {'CANCELLED'}
+        if event.type == 'WINDOW_DEACTIVATE':
+            if HUD_STATE['text_window'] == self._owner:
+                HUD_STATE['text_drag'] = None
+            if HUD_STATE['text_pointer'] == context.window:
+                _prompt_pointer(context, False)
+            return {'PASS_THROUGH'}
 
-        # Find the VIEW_3D area and WINDOW region containing the cursor
-        mx, my = event.mouse_x, event.mouse_y
         if ai_editor.handle_dock_drag(context, event) or ai_editor.handle_header_event(context, event):
             return {'RUNNING_MODAL'}
-
-        # A held chat scrollbar keeps the mouse even outside its editor.
-        ai_area, ai_region = ai_editor.captured(context) or ai_editor.region_at(context, mx, my)
+        mx, my = event.mouse_x, event.mouse_y
+        owner_focused = HUD_STATE['typing'] and HUD_STATE['text_window'] == self._owner
+        draft_region = ai_editor.draft_region(context) if owner_focused else None
+        keyboard = event.value == 'PRESS' and (
+            len(event.type) == 1 or getattr(event, 'unicode', '') or event.type in _DRAFT_KEYS)
+        draft_drag = HUD_STATE['text_drag'] and event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'LEFTMOUSE'}
+        if draft_region and (keyboard or draft_drag):
+            ai_area, ai_region = draft_region
+        else:
+            ai_area, ai_region = ai_editor.captured(context) or ai_editor.region_at(context, mx, my)
+            if not ai_region and owner_focused and event.value == 'PRESS' and event.type in {'LEFTMOUSE', 'RIGHTMOUSE'}:
+                clear_prompt_focus()
         if ai_region:
             HUD_STATE['hover'] = None
             return ai_editor.handle_event(context, event, ai_area, ai_region,
@@ -849,10 +892,13 @@ class AF_OT_ViewportHUDModal(bpy.types.Operator):
         return self._start_modal(context)
 
     def _start_modal(self, context):
-        if HUD_STATE['modal_active']:
+        self._owner = context.window.as_pointer()
+        windows = HUD_STATE['modal_windows']
+        if self._owner in windows:
             return {'CANCELLED'}
-        HUD_STATE['modal_active'] = True
+        self._token = object()
         context.window_manager.modal_handler_add(self)
+        windows[self._owner] = self._token
         return {'RUNNING_MODAL'}
 
 
@@ -865,10 +911,10 @@ def _after_file_load(*_):
     Without this the HUD and the chat would still believe the operator runs, and ignore
     every click and key until Blender restarts.
     """
-    HUD_STATE['modal_active'] = False
-    HUD_STATE['typing'] = False
+    HUD_STATE['modal_windows'].clear()
+    HUD_STATE['prompt_editors'].clear()
+    clear_prompt_focus()
     HUD_STATE['dragging'] = None
-    HUD_STATE['text_drag'] = None
     from . import ai_editor
     ai_editor.STATE['scroll_drag'] = None
     if HUD_STATE['handler'] is not None and not bpy.app.timers.is_registered(_prompt_caret_tick):
@@ -969,8 +1015,8 @@ def unregister_hud():
     if _after_file_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_after_file_load)
     _prompt_pointer(bpy.context, False)
-    HUD_STATE['text_drag'] = None
-    HUD_STATE['text_region'] = None
+    clear_prompt_focus()
+    HUD_STATE['prompt_editors'].clear()
     HUD_STATE['region_bounds'].clear()
     if bpy.app.timers.is_registered(_prompt_caret_tick):
         bpy.app.timers.unregister(_prompt_caret_tick)
@@ -978,33 +1024,44 @@ def unregister_hud():
     if HUD_STATE['handler'] is not None:
         bpy.types.SpaceView3D.draw_handler_remove(HUD_STATE['handler'], 'WINDOW')
         HUD_STATE['handler'] = None
-    HUD_STATE['modal_active'] = False
-    HUD_STATE['typing'] = False
+    HUD_STATE['modal_windows'].clear()
     HUD_STATE['dragging'] = None
 
 
 def ensure_hud_modal():
-    """Launch the modal operator if the HUD is enabled and modal isn't running yet."""
-    for window in bpy.context.window_manager.windows:
-        _sync_viewport_input(window)
-    if HUD_STATE.get('modal_active'):
-        return
+    """Give each Blender window its own chat and viewport input controller."""
     from . import ai_editor
-    scene = getattr(bpy.context, 'scene', None)
-    if not scene or not (getattr(scene, 'blendrelay_show_viewport_hud', False) or ai_editor.any_open()):
-        return
-
     wm = getattr(bpy.context, 'window_manager', None)
-    if not wm or not wm.windows:
+    if not wm:
         return
-    win = wm.windows[0]
-    for area in win.screen.areas:
-        if area.type == 'VIEW_3D' or ai_editor.is_ai_area(area):
-            for region in area.regions:
-                if region.type == 'WINDOW':
-                    try:
-                        with bpy.context.temp_override(window=win, area=area, region=region):
-                            bpy.ops.blendrelay.viewport_hud_modal('EXEC_DEFAULT')
-                    except Exception as e:
-                        pass
-                    return
+    windows = HUD_STATE['modal_windows']
+    editors = HUD_STATE['prompt_editors']
+    live_windows = set()
+    live_regions = set()
+    for window in wm.windows:
+        if not window.screen:
+            continue
+        key = window.as_pointer()
+        live_windows.add(key)
+        if editors:
+            live_regions.update(region.as_pointer() for area in window.screen.areas for region in area.regions
+                                if region.type == 'WINDOW')
+        _sync_viewport_input(window)
+        if key in windows:
+            continue
+        area = next(ai_editor.ai_areas(window.screen), None)
+        if area is None and getattr(window.scene, 'blendrelay_show_viewport_hud', False):
+            area = next((item for item in window.screen.areas if item.type == 'VIEW_3D'), None)
+        region = next((item for item in area.regions if item.type == 'WINDOW'), None) if area else None
+        if region:
+            try:
+                with bpy.context.temp_override(window=window, area=area, region=region):
+                    bpy.ops.blendrelay.viewport_hud_modal('EXEC_DEFAULT')
+            except (ReferenceError, RuntimeError, TypeError, ValueError):
+                pass
+    for key in windows.keys() - live_windows:
+        windows.pop(key, None)
+    for key in editors.keys() - live_regions:
+        editors.pop(key, None)
+    if HUD_STATE['text_region'] not in live_regions:
+        clear_prompt_focus()
