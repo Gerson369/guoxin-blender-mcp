@@ -6,10 +6,14 @@ import bpy
 from bpy.props import BoolProperty, CollectionProperty, IntProperty, PointerProperty
 
 from .localization import tr
+from .zh_hans import MESSAGES
 
 MENUS = ('VIEW3D_MT_object_context_menu', 'OUTLINER_MT_object',
          'OUTLINER_MT_collection', 'OUTLINER_MT_context_menu')
 SCENE_COLLECTION = 'SCENE_COLLECTION'
+_OBJECT_LABEL = 'Object reference: {name}'
+_COLLECTION_LABEL = 'Collection reference: {name}'
+_TITLE = 'Scene references'
 
 
 def entries(scene):
@@ -57,9 +61,39 @@ def prompt_block(references):
 
 
 def label(kind, name):
-    template = ('Collection reference: {name}' if kind in ('COLLECTION', SCENE_COLLECTION)
-                else 'Object reference: {name}')
+    template = _OBJECT_LABEL if kind == 'OBJECT' else _COLLECTION_LABEL
     return tr(template, name=name)
+
+
+def message_parts(item):
+    """Read sent references, including the exact suffix written by older versions."""
+    text = item['text']
+    if 'scene_refs' in item:
+        references = item['scene_refs']
+        if not isinstance(references, (list, tuple)):
+            return text, []
+        return text, [ref for ref in references if isinstance(ref, (list, tuple)) and len(ref) == 3
+                      and all(isinstance(value, str) for value in ref)
+                      and ref[0] in ('OBJECT', 'COLLECTION', SCENE_COLLECTION) and ref[1]]
+    for title, object_label, collection_label in (
+        (_TITLE, _OBJECT_LABEL, _COLLECTION_LABEL),
+        (MESSAGES[_TITLE], MESSAGES[_OBJECT_LABEL], MESSAGES[_COLLECTION_LABEL]),
+    ):
+        body, marker, suffix = text.rpartition(f'\n\n{title}\n')
+        if not marker or not body:
+            continue
+        refs = []
+        for line in suffix.split('\n'):
+            for kind, template in (('OBJECT', object_label), ('COLLECTION', collection_label)):
+                prefix = template.split('{name}', 1)[0]
+                if line.startswith(prefix) and line[len(prefix):].strip():
+                    refs.append((kind, line[len(prefix):], ''))
+                    break
+            else:
+                break
+        else:
+            return body, refs
+    return text, ()
 
 
 def selected_ids(context):

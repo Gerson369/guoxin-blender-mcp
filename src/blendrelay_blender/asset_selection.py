@@ -5,6 +5,7 @@ import re
 
 import bpy
 from bpy_extras import view3d_utils
+from mathutils import Vector
 
 from . import game_assets
 from .localization import tr
@@ -31,6 +32,76 @@ FENCE_PART = re.compile(
     r'[\s·_.-]*(?:横杆|立柱|木桩|桩|rails?|posts?)(?:\.\d{3,})?$',
     re.IGNORECASE,
 )
+
+GARDEN_BED = re.compile(r'土床|种植床|\b(?:garden|vegetable|planting|raised)[\s-]+beds?\b', re.I)
+GARDEN_ROW = re.compile(r'田畦|菜畦|田垄|菜垄|\b(?:crop|vegetable|planting)[\s-]+rows?\b', re.I)
+
+
+def _garden_bed_surface(obj, depsgraph):
+    surface = obj.evaluated_get(depsgraph)
+    if not surface.data.polygons:
+        return None
+    matrix = surface.matrix_world
+    inverse = matrix.inverted_safe()
+    corners = [matrix @ Vector(corner) for corner in surface.bound_box]
+    low = tuple(min(corner[axis] for corner in corners) for axis in range(2))
+    high = tuple(max(corner[axis] for corner in corners) for axis in range(3))
+    down = inverse.to_3x3() @ Vector((0, 0, -1))
+    return surface, inverse, low, high, down.normalized()
+
+
+def _garden_row_owner(row, beds, depsgraph, tolerance):
+    evaluated = row.evaluated_get(depsgraph)
+    polygons = evaluated.data.polygons
+    if not polygons:
+        return None
+    # Edge vertices may overhang the bed even when the entire row follows it.
+    # Sample face centres against the actual soil mesh to keep adjacent beds separate.
+    stride = max(1, (len(polygons) + 63) // 64)
+    points = [evaluated.matrix_world @ polygons[index].center
+              for index in range(0, len(polygons), stride)]
+    owner = None
+    for bed, (surface, inverse, low, high, down) in beds.items():
+        supported = 0
+        for point in points:
+            if not all(low[axis] <= point[axis] <= high[axis] for axis in range(2)):
+                continue
+            origin = inverse @ Vector((point.x, point.y, high[2] + tolerance))
+            hit, location, _, _ = surface.ray_cast(origin, down)
+            if hit and abs((surface.matrix_world @ location).z - point.z) <= tolerance:
+                supported += 1
+        if supported * 3 >= len(points) * 2:
+            if owner is not None:
+                return None
+            owner = bed
+    return owner
+
+
+def garden_group(context, seed, selectable):
+    name = seed.name.replace('_', ' ')
+    if seed not in selectable or not (GARDEN_BED.search(name) or GARDEN_ROW.search(name)):
+        return []
+    depsgraph = context.evaluated_depsgraph_get()
+    beds, rows = {}, []
+    for obj in selectable:
+        if obj.type != 'MESH' or obj.parent or game_assets.is_generated_helper(obj):
+            continue
+        name = obj.name.replace('_', ' ')
+        if GARDEN_BED.search(name):
+            if surface := _garden_bed_surface(obj, depsgraph):
+                beds[obj] = surface
+        elif GARDEN_ROW.search(name):
+            rows.append(obj)
+    if not beds or (seed not in beds and seed not in rows):
+        return []
+    # Import here because asset placement also uses the selection helpers.
+    from .asset_placement import metres_per_unit
+    tolerance = .5 / metres_per_unit(context.scene)
+    owners = {row: _garden_row_owner(row, beds, depsgraph, tolerance) for row in rows}
+    bed = seed if seed in beds else owners.get(seed)
+    if bed is None:
+        return []
+    return [bed, *(row for row, owner in owners.items() if owner == bed)]
 
 
 def fence_group(seed, selectable):
@@ -66,6 +137,9 @@ def whole_asset(context, seed, selectable):
 
     if fence := fence_group(seed, selectable):
         return seed, fence
+
+    if garden := garden_group(context, seed, selectable):
+        return seed, garden
 
     family, role = game_assets.part_name(seed.name)
     if family and role and game_assets.eligible(seed) and not game_assets.OUTSIDE.search(seed.name):

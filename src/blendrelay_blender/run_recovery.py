@@ -29,8 +29,19 @@ def _texts(values):
     return isinstance(values, (tuple, list)) and all(isinstance(value, str) for value in values)
 
 
+def _refs(values):
+    return isinstance(values, (tuple, list)) and all(
+        _texts(ref) and len(ref) == 3 and ref[0] in _REF_TYPES and ref[1] for ref in values)
+
+
+def _valid_message(value):
+    return (isinstance(value, dict) and value.keys() == {'text', 'images', 'scene_refs'}
+            and isinstance(value['text'], str) and bool(value['text'].strip())
+            and _texts(value['images']) and _refs(value['scene_refs']))
+
+
 def _valid(record):
-    return (isinstance(record, dict) and record.keys() == _FIELDS
+    return (isinstance(record, dict) and _FIELDS <= record.keys() <= _FIELDS | {'message'}
             and _id(record['turn_id']) and _id(record['chat_id'])
             and isinstance(record['prompt'], str) and bool(record['prompt'].strip())
             and isinstance(record['agent'], str) and record['agent'] in _AGENTS
@@ -40,9 +51,8 @@ def _valid(record):
             and isinstance(record['task_mode'], str) and bool(record['task_mode'])
             and isinstance(record['context'], dict)
             and _texts(record['images'])
-            and isinstance(record['object_refs'], (tuple, list))
-            and all(_texts(ref) and len(ref) == 3 and ref[0] in _REF_TYPES and ref[1]
-                    for ref in record['object_refs'])
+            and _refs(record['object_refs'])
+            and ('message' not in record or _valid_message(record['message']))
             and isinstance(record['verification_pass'], bool))
 
 
@@ -152,13 +162,15 @@ class Journal:
 
     def begin(self, *, prompt, agent, model, chat_id, session_id='', checkpoint='',
               task_mode='AUTO', context=None, images=(), object_refs=(), verification_pass=False,
-              turn_id=None):
+              turn_id=None, message=None):
         """Start an explicitly requested turn and own its slot until it stops."""
         record = dict(turn_id=uuid.uuid4().hex if turn_id is None else turn_id, prompt=prompt,
                       agent=agent, model=model, chat_id=chat_id, session_id=session_id,
                       checkpoint=checkpoint, task_mode=task_mode,
                       context={} if context is None else context, images=images,
                       object_refs=object_refs, verification_pass=verification_pass)
+        if message is not None:
+            record['message'] = message
         return self._begin(record, replace=True)
 
     def claim(self):

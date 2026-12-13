@@ -102,10 +102,14 @@ def _duration(seconds):
     return f'{seconds}s' if seconds < 60 else f'{seconds // 60}m {seconds % 60:02d}s'
 
 
-def add_activity(text, kind='text', images=None, label='', ref='', current=None):
+def _user_item(text, images, scene_refs):
+    return dict(kind='user', text=text, images=images, scene_refs=list(scene_refs))
+
+
+def add_activity(text, kind='text', images=None, label='', ref='', current=None, *, scene_refs=()):
     """Add an event of an agent run to the conversation. Safe to call from any thread.
 
-    Kinds: user (with the image files sent along), text (anything the agent says: a
+    Kinds: user (with the image files and scene references sent along), text (anything the agent says: a
     note while it works, or its answer), final (the run's last answer; skipped when
     already shown), tool and tool_error (`text` is the tool's name, `label` what the
     agent said the call is for, `ref` names the call so that a later tool_label or
@@ -132,7 +136,7 @@ def add_activity(text, kind='text', images=None, label='', ref='', current=None)
         if kind == 'user':
             if not text:
                 return
-            _items.append(dict(kind='user', text=text, images=paths))
+            _items.append(_user_item(text, paths, scene_refs))
             _turn.update(start=now, usage='', open=True, checkpoint='')
             STATE['scroll'] = 0.0
             STATE['followup_job'] = None
@@ -460,8 +464,11 @@ def reopen_recoverable_turn(record):
             _items.pop()
         last = next((item for item in reversed(_items) if item['kind'] == 'user'), None)
         if not last or last.get('recovery_turn') != record['turn_id']:
-            _items.append(dict(kind='user', text=record['prompt'], images=list(record['images']),
-                               recovery_turn=record['turn_id']))
+            message = record.get('message')
+            item = (_user_item(message['text'], list(message['images']), message['scene_refs']) if message
+                    else _user_item(record['prompt'], list(record['images']), record['object_refs']))
+            item['recovery_turn'] = record['turn_id']
+            _items.append(item)
         now = time.time()
         _chat.update(id=record['chat_id'], created=_chat['created'] or now, dirty=True, changed=now)
         _turn.update(start=now, usage='', open=True, checkpoint=record['checkpoint'], thinking='')
@@ -1096,17 +1103,46 @@ def _draw_eye(x, mid, s, color):
     hud._draw_circle(x + 6.5 * s, mid, 1.7 * s, color)
 
 
+def _user_layout(item, width, s):
+    def build():
+        body, references = scene_references.message_parts(item)
+        text = body.replace('\t', '    ')
+        max_width = min(width * .84, width - 36 * s)
+        rows = [(line.start, text[line.start:line.end].rstrip(' '))
+                for line in wrap_lines(text, max(8, max_width - 28 * s),
+                                       lambda value: _measure(value, 13 * s))]
+        cards = []
+        for kind, name, _library in references:
+            lines = _wrap(scene_references.label(kind, name), max_width - 36 * s, 11.5 * s)
+            cards.append((kind, lines, max(_measure(line, 11.5 * s) for line in lines) + 36 * s,
+                          (14 + len(lines) * 16) * s))
+        return body, rows, cards
+
+    return _cached(item, ('user', round(width), round(s, 3), simplified_chinese()), build)
+
+
+def _draw_reference_card(kind, lines, x, top, width, height, s):
+    _box(x, top - height, width, height, 8 * s, SURFACE_HI, BORDER)
+    icon_x, icon_y = x + 15 * s, top - 15 * s
+    outline = ([(0, 5), (5, 2), (5, -3), (0, -6), (-5, -3), (-5, 2), (0, 5)] if kind == 'OBJECT'
+               else [(-6, -4), (-6, 5), (-1, 5), (1, 3), (6, 3), (6, -4), (-6, -4)])
+    _lines([(icon_x + dx * s, icon_y + dy * s) for dx, dy in outline], ACCENT, 1.25 * s)
+    if kind == 'OBJECT':
+        glyph = [(-5, 2), (0, -1), (5, 2)]
+        _lines([(icon_x + dx * s, icon_y + dy * s) for dx, dy in glyph], ACCENT, 1.25 * s)
+        _lines([(icon_x, icon_y - s), (icon_x, icon_y - 6 * s)], ACCENT, 1.25 * s)
+    for index, line in enumerate(lines):
+        y = _baseline(top - (7 + index * 16) * s, 16 * s, 11.5 * s)
+        _text(line, x + 26 * s, y, 11.5 * s, TEXT)
+
+
 def _block_height(block, width, s):
     kind = block['type']
     if kind == 'user':
         item = block['item']
-        text = item['text'].replace('\t', '    ')
-        wrap_width = max(8, min(width * .84, width - 36 * s) - 28 * s)
-        lines = _cached(item, ('user', round(width), round(s, 3)),
-                        lambda: [(line.start, text[line.start:line.end].rstrip(' '))
-                                 for line in wrap_lines(text, wrap_width, lambda value: _measure(value, 13 * s))])
-        pictures = (USER_PICTURE + 8) * s if block['item'].get('images') else 0
-        return len(lines) * 20 * s + 18 * s + pictures
+        _, rows, cards = _user_layout(item, width, s)
+        pictures = (USER_PICTURE + 8) * s if item.get('images') else 0
+        return len(rows) * 20 * s + 18 * s + pictures + sum(card[3] + 6 * s for card in cards)
     if kind == 'images':
         height, tiles, _hidden = _picture_layout(block['paths'], width, s)
         rows = tiles[-1][2] + 1
@@ -1193,7 +1229,10 @@ def _draw_block(block, x, top, width, s, bounds):
                 _draw_tile(bounds, f'img:{id(item)}:{index}', pictures, index, start + tx, top - tall, tile_w, tall,
                            s, 10 * s, clip=True, more=hidden if index == tiles[-1][0] else 0)
             top -= tall + 8 * s
-        rows = item['_cache'][('user', round(width), round(s, 3))]
+        body, rows, cards = _user_layout(item, width, s)
+        for ref_kind, lines, card_width, card_height in cards:
+            _draw_reference_card(ref_kind, lines, x + width - card_width, top, card_width, card_height, s)
+            top -= card_height + 6 * s
         size = 13 * s
         height = 20 * s
         bubble_w = max(_measure(text, size) for _, text in rows) + 28 * s
@@ -1208,10 +1247,10 @@ def _draw_block(block, x, top, width, s, bounds):
             lines.append((y - height / 2, left, size, offset, text))
             _draw_message_selection(key, offset, text, left, y, height, size, s)
             _text(text, left, _baseline(y, height, size), size, TEXT)
-        if item['text']:
+        if body:
             bounds.setdefault('selectable_messages', []).append(dict(
                 key=key, low=top - bubble_h, high=top, left=bx, right=bx + bubble_w,
-                lines=lines, text=item['text'].replace('\t', '    '), original=item['text'], user=True,
+                lines=lines, text=body.replace('\t', '    '), original=body, user=True,
             ))
     elif kind == 'text':
         item = block['item']

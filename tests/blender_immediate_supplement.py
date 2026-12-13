@@ -16,7 +16,7 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from blendrelay_blender import ai_editor, bridge_ui as ui, scene_references
+from blendrelay_blender import ai_editor, bridge_ui as ui, chat_store, scene_references
 from blender_isolation import isolate
 
 
@@ -200,8 +200,18 @@ def verify(folder):
         assert all(text in prompt for text in (REQUEST, SUPPLEMENT, 'Original Bridge', 'Supplement Road'))
         assert NEW_DRAFT not in prompt and 'New Draft Field' not in prompt
         messages = [item for item in ai_editor.activity() if item['kind'] == 'user']
-        assert len(messages) == 2 and messages[-1]['text'].startswith(SUPPLEMENT)
+        assert [item['text'] for item in messages] == [REQUEST, SUPPLEMENT]
+        assert messages[0]['scene_refs'] == [('OBJECT', 'Original Bridge', '')]
+        assert messages[-1]['scene_refs'] == [('OBJECT', 'Supplement Road', '')]
         assert messages[-1]['images'] == [str(supplement_image)]
+        journal = ui.STATE['recovery_lease'].record
+        assert journal['message']['text'] == SUPPLEMENT
+        assert journal['message']['scene_refs'] == [['OBJECT', 'Supplement Road', '']]
+        assert len(journal['object_refs']) == 2
+        saved = chat_store.load(ai_editor._chat['folder'], chat_id)
+        saved_messages = [item for item in saved['items'] if item['kind'] == 'user']
+        assert [item['text'] for item in saved_messages] == [REQUEST, SUPPLEMENT]
+        assert saved_messages[-1]['scene_refs'] == [['OBJECT', 'Supplement Road', '']]
         ui.poll_supplement(context)
         assert len(processes) == 2, 'A timer polling twice must not send the supplement twice'
 
@@ -252,6 +262,31 @@ def verify(folder):
         context.window.scene = scene
         pending_is_held(stale)
         draft_is_intact()
+
+        select_draft(REQUEST, original_image, 'Original Bridge')
+        ui.start_agent(context)
+        running = processes[-1]
+        running.await_prompt()
+        select_draft(QUEUED, new_image, 'New Draft Field')
+        assert ai_editor._queue_followup(context)
+        Path(ui.STATE['agent_output']).write_text('Fixture finished', encoding='utf-8')
+        running.exit_code = 0
+        ui.check_agent()
+        ai_editor._poll_queued_followup(context)
+        assert processes[-1] is not running and 'New Draft Field' in processes[-1].await_prompt()
+        last = next(item for item in reversed(ai_editor.activity()) if item['kind'] == 'user')
+        assert last['text'] == QUEUED
+        assert last['scene_refs'] == [('OBJECT', 'New Draft Field', '')]
+        assert last['images'] == [str(new_image)]
+        Path(ui.STATE['agent_output']).write_text('Queued fixture finished', encoding='utf-8')
+        processes[-1].exit_code = 0
+        with patch.object(ai_editor, 'schedule_followups'):
+            ui.check_agent()
+
+    legacy = '这里的没修正\n\n场景引用\n物体 · 南院 · 平行后篱\n集合 · 菜地'
+    assert scene_references.message_parts({'text': legacy}) == (
+        '这里的没修正', [('OBJECT', '南院 · 平行后篱', ''), ('COLLECTION', '菜地', '')])
+    assert scene_references.message_parts({'text': legacy, 'scene_refs': []}) == (legacy, [])
     print('PASS immediate supplement waits for cancellation, resumes the original session and model, preserves newer drafts, transfers the queue and keeps undelivered supplements', flush=True)
 
 

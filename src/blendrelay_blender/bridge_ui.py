@@ -39,14 +39,14 @@ def redraw():
     ai_editor.tag_redraw()
 
 
-def feed(text, kind='info', images=None, label='', ref='', current=None):
+def feed(text, kind='info', images=None, label='', ref='', current=None, *, scene_refs=()):
     """Show agent progress in the BlendRelay chat (any thread); `images` are picture files.
 
     A tool call can carry `label`, what the agent said it is for, and `ref`, which
     lets a later event name the same call. `current`, when given, says whether the run
     the line comes from is still the active one; it is asked inside the chat's lock.
     """
-    ai_editor.add_activity(text, kind, images, label=label, ref=ref, current=current)
+    ai_editor.add_activity(text, kind, images, label=label, ref=ref, current=current, scene_refs=scene_refs)
 
 
 def result_image_paths(result):
@@ -1299,6 +1299,7 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
             attached_scene_refs = tuple(dict.fromkeys((*attached_scene_refs, *continuation['scene_refs'])))
     else:
         attached_scene_refs = () if verification_pass or prompt_override else scene_references.snapshot(context.scene)
+    display_refs = submission['scene_refs'] if submission else attached_scene_refs
     recovery_instruction = ''
     if recovered:
         recovery_instruction = (
@@ -1460,6 +1461,8 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
                            chat_id=ai_editor.reserve_turn_chat(), checkpoint=before['version_id'],
                            task_mode=task_mode, context=recovery_context, images=source_references,
                            object_refs=attached_scene_refs, turn_id=uuid.uuid4().hex)
+            if continuation:
+                payload['message'] = dict(text=prompt, images=submission['attachments'], scene_refs=display_refs)
             try:
                 if journal := recovery_journal(context):
                     lease = journal.begin(**payload)
@@ -1513,12 +1516,8 @@ def start_agent(context, prompt_override=None, use_region=False, verification_pa
     elif prompt_override:
         feed('Verify the scene against my request and fix what is off', 'user', reference_images(context.scene))
     else:
-        display_prompt = prompt
-        display_refs = submission['scene_refs'] if submission else attached_scene_refs
-        if display_refs:
-            labels = [scene_references.label(kind, name) for kind, name, _ in display_refs]
-            display_prompt += '\n\n' + tr('Scene references') + '\n' + '\n'.join(labels)
-        feed(display_prompt, 'user', submission['attachments'] if submission else reference_images(context.scene))
+        feed(prompt, 'user', submission['attachments'] if submission else reference_images(context.scene),
+             scene_refs=display_refs)
         if not submission and context.scene.is_editable:
             context.scene.blendrelay_draft_scene_refs.clear()
     if before:
