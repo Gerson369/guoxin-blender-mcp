@@ -540,18 +540,40 @@ class BR_OT_RecenterGameAsset(bpy.types.Operator):
 def draw_actions(layout, context, *, in_panel=False):
     from . import asset_check, asset_selection
     root = asset_root(context.active_object)
+    viewport = asset_viewport(context)
+    isolate_label = tr('Restore Viewport' if viewport and viewport.spaces.active.local_view else 'Isolate Selection')
     layout.operator(asset_selection.BR_OT_SelectWholeAsset.bl_idname,
                     text=tr(asset_selection.BR_OT_SelectWholeAsset.bl_label), icon='RESTRICT_SELECT_OFF')
+    layout.operator('blendrelay.isolate_game_asset', text=isolate_label, icon='ZOOM_SELECTED')
     if not root:
         layout.operator(BR_OT_OrganizeGameAsset.bl_idname, icon='OUTLINER_OB_EMPTY')
     layout.operator(BR_OT_RecenterGameAsset.bl_idname, text=tr('Set Center Cursor'), icon='PIVOT_BOUNDBOX')
-    if in_panel:
+    if not in_panel:
+        layout.operator('blendrelay.ground_asset', icon='SNAP_FACE')
+    else:
         layout.operator(BR_OT_RecenterGameAsset.bl_idname, text=tr('Set Center Cursors for All Models'),
                         icon='OBJECT_DATA').all_models = True
     if root:
-        if in_panel:
-            layout.operator(asset_check.BR_OT_CheckGameAsset.bl_idname, text=tr('Check Game Asset'), icon='VIEWZOOM')
         layout.operator(BR_OT_UnpackGameAsset.bl_idname, text=tr('Undo Asset Organization'), icon='LOOP_BACK')
+    if not in_panel:
+        return
+
+    repair = layout.box()
+    repair.label(text=tr('Inspection and Repair'))
+    repair.operator(asset_check.BR_OT_CheckGameAsset.bl_idname, icon='VIEWZOOM')
+    repair.operator('blendrelay.ground_asset', icon='SNAP_FACE')
+    repair.operator('blendrelay.repair_road_seam', icon='LINKED')
+    asset_check.draw_latest(repair, context)
+
+    placement = layout.box()
+    placement.label(text=tr('Placement and Replacement'))
+    placement.operator('blendrelay.space_asset_evenly', icon='MOD_ARRAY')
+    placement.operator('blendrelay.replace_game_props', icon='FILE_REFRESH')
+
+    files = layout.box()
+    files.label(text=tr('Save and Export'))
+    files.operator('blendrelay.save_asset_test_copy', icon='FILE_BLEND')
+    files.operator('blendrelay.export_asset_godot', icon='EXPORT')
 
 
 def draw_context_menu(self, context):
@@ -576,10 +598,8 @@ class BR_PT_GameAsset(bpy.types.Panel):
 
     def draw(self, context):
         self.layout.operator_context = 'INVOKE_DEFAULT'
-        from . import asset_check
         self.layout.prop(context.scene, 'blendrelay_select_whole_asset', text=tr('Click to select whole asset'))
         draw_actions(self.layout, context, in_panel=True)
-        asset_check.draw_latest(self.layout, context)
 
 
 CLASSES = (BR_PG_AssetReview, BR_OT_OrganizeGameAsset, BR_OT_UnpackGameAsset, BR_OT_RecenterGameAsset, BR_PT_GameAsset)

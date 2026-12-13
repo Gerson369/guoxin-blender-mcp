@@ -13,20 +13,30 @@ bl_info = {
 }
 
 def register():
-    from . import asset_check, bridge_ui as ui, game_assets, localization, scene_references
+    from . import asset_check, asset_convenience, asset_delivery, asset_placement, asset_road
+    from . import bridge_ui as ui, game_assets, localization, scene_references
     localization.register()
     try:
         scene_references.register()
         ui.register()
         game_assets.register()
         asset_check.register()
+        asset_convenience.register()
+        asset_placement.register()
+        asset_road.register()
+        asset_delivery.register()
     except Exception:
         localization.unregister()
         raise
 
 def unregister():
-    from . import asset_check, bridge_ui as ui, game_assets, localization, scene_references
+    from . import asset_check, asset_convenience, asset_delivery, asset_placement, asset_road
+    from . import bridge_ui as ui, game_assets, localization, scene_references
     try:
+        asset_delivery.unregister()
+        asset_road.unregister()
+        asset_placement.unregister()
+        asset_convenience.unregister()
         asset_check.unregister()
         game_assets.unregister()
         ui.unregister()

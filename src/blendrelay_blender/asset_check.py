@@ -18,6 +18,7 @@ UP = Vector((0, 0, 1))
 DOWN = -UP
 PIVOT_TOLERANCE_M = .01
 SUPPORT_TOLERANCE_M = .03
+FOOTING_MARK = 'blendrelay_stair_footing'
 PROBE_DEPTH_M = 2.0
 
 
@@ -27,6 +28,7 @@ class Issue:
     message: str
     detail: str = ''
     review: bool = False
+    fix_stair: bool = False
 
 
 @dataclass
@@ -36,6 +38,13 @@ class Report:
     parts: int = 0
     stairs: int = 0
     pivot_offset_m: float | None = None
+
+
+
+@dataclass
+class RoadReport:
+    roads: tuple[str, ...]
+    findings: tuple[str, ...]
 
 
 _reports = {}
@@ -116,6 +125,11 @@ def below(supports, point, metres_per_unit):
     return nearest
 
 
+
+def is_stair(obj):
+    return not obj.get(FOOTING_MARK) and bool(STAIR.search(obj.name.replace('_', ' ')))
+
+
 def check_stair(obj, depsgraph, metres_per_unit):
     samples = underside_samples(obj, depsgraph, metres_per_unit)
     if not samples:
@@ -134,7 +148,7 @@ def check_stair(obj, depsgraph, metres_per_unit):
     elif distance:
         detail += ' · ' + tr('largest gap {gap} cm', gap=round(max(distance) * 100, 1))
     message = 'Stair footing is floating' if bad == len(samples) else 'Stair footing is partly unsupported'
-    return Issue(obj.name, tr(message), detail)
+    return Issue(obj.name, tr(message), detail, fix_stair=True)
 
 
 def inspect(context, root):
@@ -147,7 +161,7 @@ def inspect(context, root):
         record.issues.append(Issue(root.name, tr('The asset has no mesh parts')))
     member_set = set(members)
     reported = set()
-    stairs = {obj for obj in members if STAIR.search(obj.name.replace('_', ' '))}
+    stairs = {obj for obj in members if is_stair(obj)}
 
     # The original roster gives stronger evidence than nearby geometry. A
     # separately approved part which was later unparented can still be identified.
@@ -156,7 +170,7 @@ def inspect(context, root):
             if obj not in member_set:
                 record.issues.append(Issue(name, tr('Recorded part is outside the asset hierarchy')))
                 reported.add(obj)
-                if STAIR.search(obj.name.replace('_', ' ')):
+                if is_stair(obj):
                     stairs.add(obj)
 
     if members:
@@ -166,13 +180,13 @@ def inspect(context, root):
             if obj not in member_set and obj not in reported:
                 record.issues.append(Issue(obj.name, tr('Matching part is outside the asset hierarchy')))
                 reported.add(obj)
-                if STAIR.search(obj.name.replace('_', ' ')):
+                if is_stair(obj):
                     stairs.add(obj)
         for candidate, reason in plan.review:
             obj = candidate.object
             if obj not in member_set and obj not in reported:
                 record.issues.append(Issue(obj.name, tr('Confirm whether this nearby part belongs'), tr(reason), review=True))
-                if STAIR.search(obj.name.replace('_', ' ')):
+                if is_stair(obj):
                     stairs.add(obj)
 
     foundation = assets.find_foundation(root, members)
@@ -214,20 +228,56 @@ def draw_report(layout, report):
                               icon='QUESTION' if issue.review else 'ERROR')
         button.target = issue.target
         box.label(text=issue.message)
+        if issue.fix_stair:
+            row = box.row()
+            row.operator_context = 'INVOKE_DEFAULT'
+            row.operator('blendrelay.ground_asset', text=tr('Preview Stair Repair'),
+                         icon='SNAP_FACE').target = issue.target
         for line in issue.detail.split(' · '):
             if line:
                 box.label(text=line)
 
 
 def draw_latest(layout, context):
-    if report := _reports.get(context.scene.as_pointer()):
+    from . import asset_road
+    report = _reports.get(context.scene.as_pointer())
+    if isinstance(report, Report):
         draw_report(layout.box(), report)
+    elif isinstance(report, RoadReport):
+        box = layout.box()
+        box.label(text=tr('Road Seam Inspection'), icon='VIEWZOOM')
+        for name in report.roads:
+            box.label(text=name, icon='OBJECT_DATA')
+        for line in report.findings:
+            box.label(text=line)
+        row = box.row()
+        row.enabled = set(report.roads) == {obj.name for obj in asset_road.selected_roads(context)}
+        row.operator_context = 'INVOKE_DEFAULT'
+        row.operator('blendrelay.repair_road_seam', icon='SNAP_FACE')
+
+
+def refresh_after_stair_fix(context):
+    report = _reports.get(context.scene.as_pointer())
+    if isinstance(report, Report) and (root := context.view_layer.objects.get(report.root)):
+        refresh_report(context, [root])
+
+
+def refresh_after_road_fix(context):
+    from . import asset_road
+    key = context.scene.as_pointer()
+    report = _reports.get(key)
+    if isinstance(report, RoadReport):
+        roads = tuple(obj.name for obj in asset_road.selected_roads(context))
+        if set(roads) == set(report.roads):
+            _reports[key] = RoadReport(roads, tuple(asset_road.inspect_selection(context)))
+            for area in context.screen.areas if context.screen else ():
+                area.tag_redraw()
 
 
 def refresh_report(context, roots):
     scene_key = context.scene.as_pointer()
     report = _reports.get(scene_key)
-    if report:
+    if isinstance(report, Report):
         root = next((obj for obj in roots if obj.name == report.root), None)
         if root:
             _reports[scene_key] = inspect(context, root)
@@ -238,15 +288,25 @@ def refresh_report(context, roots):
 class BR_OT_CheckGameAsset(bpy.types.Operator):
     bl_idname = 'blendrelay.check_game_asset'
     bl_label = 'Check Game Asset'
-    bl_description = 'Check for missing hierarchy parts, floating stairs and a misplaced foundation pivot'
+    bl_description = 'Check a game asset or inspect the seam between two selected road sections'
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(assets.asset_root(context.active_object))
+        from . import asset_road
+        return context.mode == 'OBJECT' and (bool(assets.asset_root(context.active_object))
+                                             or len(asset_road.selected_roads(context)) == 2)
 
     def execute(self, context):
-        root = assets.asset_root(context.active_object)
-        _reports[context.scene.as_pointer()] = inspect(context, root)
+        from . import asset_road
+        roads = asset_road.selected_roads(context)
+        if len(roads) == 2:
+            report = RoadReport(tuple(obj.name for obj in roads), tuple(asset_road.inspect_selection(context)))
+        else:
+            root = assets.asset_root(context.active_object)
+            if not root:
+                return {'CANCELLED'}
+            report = inspect(context, root)
+        _reports[context.scene.as_pointer()] = report
         if context.area:
             context.area.tag_redraw()
         return {'FINISHED'}
